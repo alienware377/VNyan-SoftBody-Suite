@@ -75,6 +75,7 @@ namespace SoftBodySuite.Squish
         class ClipTarget
         {
             public SkinnedMeshRenderer smr;
+            public readonly SkinCheck skin = new SkinCheck();   // does Unity skin smr (see ProxyScale)
             public Mesh bake;                       // reused garment bake
             public MeshFilter follow;               // a deformer's display copy, if one drives it
             public Vector3[] gv, gn;                // garment verts / normals (current frame)
@@ -88,7 +89,8 @@ namespace SoftBodySuite.Squish
         readonly List<Vector3> clipScratch = new List<Vector3>();
         readonly List<ClipTarget> clipTargets = new List<ClipTarget>();
         bool clipBound; float clipBindT;
-        int clipLastRange, clipLastClear;
+        int clipLastRange, clipLastClear, clipLastRim;
+        int clipLastSig;                            // which garments the list excludes, as of the last bind
         public static SquishSettings settingsRef;   // plugin-global settings (clip guard options)
         public static SquishConfig configRef;
         GameObject avatarRef;
@@ -101,10 +103,29 @@ namespace SoftBodySuite.Squish
         public Vector3[] BakedVerts { get { return bakedVerts; } }
         public Transform Root { get { return go != null ? go.transform : null; } }
 
+        // keeps the proxy at the inverse of the renderer's world scale (see ProxyScale)
+        // every frame, so a scale change after attach is followed
+        bool scaleLogged;
+        Vector3 clipScale;   // the renderer's bake scale when the clip guard was last bound
+        readonly SkinCheck skin = new SkinCheck();   // does Unity skin smr (see ProxyScale)
+        public void SyncScale()
+        {
+            if (go == null || smr == null) return;
+            Vector3 ls = smr.transform.lossyScale;
+            Vector3 bs = ProxyScale.BakeScale(smr, ls, skin);
+            if (!ProxyScale.Sync(go.transform, bs)) return;
+            // the guard's rest distances are metres at the old size: bind again past 1%
+            if ((bs - clipScale).sqrMagnitude > 1e-4f * clipScale.sqrMagnitude) { clipScale = bs; ClipGuardInvalidate(); }
+            if (scaleLogged) return;
+            scaleLogged = true;
+            Debug.Log("[Squish] '" + smr.name + "' scale changed after attach: lossyScale=" + ls.ToString("0.###"));
+        }
+
         public void Attach(SkinnedMeshRenderer target, SquishMesh meshCfg, GameObject avatar, Animator anim)
         {
             Detach();
             smr = target; cfg = meshCfg;
+            skin.Forget();
             if (smr == null || smr.sharedMesh == null) return;
 
             baked = new Mesh(); baked.MarkDynamic();
@@ -124,6 +145,8 @@ namespace SoftBodySuite.Squish
             go.transform.localPosition = Vector3.zero;
             go.transform.localRotation = Quaternion.identity;
             go.transform.localScale = Vector3.one;
+            clipScale = ProxyScale.BakeScale(smr, smr.transform.lossyScale, skin);
+            ProxyScale.Sync(go.transform, clipScale);
             mf = go.AddComponent<MeshFilter>(); mf.sharedMesh = display;
             mr = go.AddComponent<MeshRenderer>();
             mr.sharedMaterials = smr.sharedMaterials;
@@ -138,6 +161,7 @@ namespace SoftBodySuite.Squish
                 + " lossyScale=" + smr.transform.lossyScale.ToString("0.###")
                 + " bakeBounds=" + baked.bounds.size.ToString("0.###")
                 + " smrLocalBounds=" + smr.localBounds.size.ToString("0.###"));
+            ProxyScale.CheckBounds("[Squish]", smr, baked.bounds, go.transform, skin);
 
             avatarRef = avatar;
             // build sims
@@ -300,7 +324,8 @@ namespace SoftBodySuite.Squish
             }
         }
 
-        // union-select from MULTIPLE bone groups (weights summed, then clamped)
+        // union-select from MULTIPLE bone groups (weights summed, then clamped). Kept as it was
+        // for the multi-mesh apply, which picks garment regions from the body's bones.
         public static void SelectFromBonesOn(SkinnedMeshRenderer smr, SoftBodySuite.SuiteRegion region,
                                              List<string> boneNames, float threshold, bool includeChildren)
         {
@@ -332,6 +357,126 @@ namespace SoftBodySuite.Squish
                 if (bw[i].boneIndex3 < pick.Length && pick[bw[i].boneIndex3]) wv += bw[i].weight3;
                 if (wv >= threshold) { region.vertIndex.Add(i); region.weight.Add(Mathf.Clamp01(wv)); }
             }
+        }
+
+        // What the last group pick found, one entry per ticked group, for the status line.
+        public static string lastPickReport = "";
+
+        // The group pick in the window. Each ticked group (a bone, plus its children when
+        // that is on) is scaled so its own strongest vert is 1 before the groups are added
+        // up, and the threshold is a share of that peak. Without this, a group whose bone
+        // only ever owns a third of a vert (butt and thigh helper bones that share their
+        // verts with the hips and legs) fell under the absolute threshold almost everywhere:
+        // ticking two such groups showed only the one that happened to reach it, and the
+        // little that got through was painted so faintly it barely moved. Groups whose
+        // bones already reach 1 (breast bones) come out exactly as before.
+        // Reads every influence of the vert (GetAllBoneWeights), not just the first four,
+        // and every bone carrying a ticked name, not only the first one found.
+        public static void SelectFromBoneGroups(SkinnedMeshRenderer smr, SoftBodySuite.SuiteRegion region,
+                                                List<string> boneNames, float threshold, bool includeChildren)
+        {
+            lastPickReport = "";
+            if (smr == null || smr.sharedMesh == null || boneNames == null || boneNames.Count == 0) return;
+            Transform[] bones = smr.bones;
+            int K = boneNames.Count;
+            // which groups each bone belongs to (a bone can sit in two ticked branches)
+            List<int>[] groupsOf = new List<int>[bones.Length];
+            bool[] found = new bool[K];
+            HashSet<Transform> skinBones = new HashSet<Transform>();
+            for (int b = 0; b < bones.Length; b++) if (bones[b] != null) skinBones.Add(bones[b]);
+            for (int k = 0; k < K; k++)
+            {
+                for (int b = 0; b < bones.Length; b++)
+                {
+                    Transform t = bones[b]; if (t == null) continue;
+                    bool inGroup = t.name == boneNames[k];
+                    if (!inGroup && includeChildren)
+                        for (Transform pp = t.parent; pp != null; pp = pp.parent)
+                            if (pp.name == boneNames[k] && skinBones.Contains(pp)) { inGroup = true; break; }
+                    if (!inGroup) continue;
+                    if (t.name == boneNames[k]) found[k] = true;
+                    if (groupsOf[b] == null) groupsOf[b] = new List<int>(2);
+                    if (!groupsOf[b].Contains(k)) groupsOf[b].Add(k);
+                }
+            }
+
+            Mesh mesh = smr.sharedMesh;
+            int nv = mesh.vertexCount;
+            var bpv = mesh.GetBonesPerVertex();
+            var all = mesh.GetAllBoneWeights();
+            bool full = bpv.Length == nv && all.Length > 0;
+            BoneWeight[] bw = full ? null : mesh.boneWeights;
+            if (!full && (bw == null || bw.Length != nv)) return;
+
+            float[] acc = new float[K];
+            float[] peak = new float[K];
+            int[] touched = new int[K];
+            // pass 1: each group's own strongest vert
+            int run = 0;
+            for (int v = 0; v < nv; v++)
+            {
+                System.Array.Clear(acc, 0, K);
+                if (full)
+                {
+                    int n = bpv[v];
+                    for (int j = 0; j < n; j++) AddInfluence(acc, groupsOf, all[run + j].boneIndex, all[run + j].weight);
+                    run += n;
+                }
+                else AddLegacy(acc, groupsOf, bw[v]);
+                for (int k = 0; k < K; k++)
+                {
+                    if (acc[k] > peak[k]) peak[k] = acc[k];
+                    if (acc[k] > 0.001f) touched[k]++;
+                }
+            }
+            // pass 2: add the scaled groups, keep what clears the threshold
+            region.vertIndex.Clear(); region.weight.Clear();
+            run = 0;
+            for (int v = 0; v < nv; v++)
+            {
+                System.Array.Clear(acc, 0, K);
+                if (full)
+                {
+                    int n = bpv[v];
+                    for (int j = 0; j < n; j++) AddInfluence(acc, groupsOf, all[run + j].boneIndex, all[run + j].weight);
+                    run += n;
+                }
+                else AddLegacy(acc, groupsOf, bw[v]);
+                float wv = 0f;
+                for (int k = 0; k < K; k++) if (peak[k] > 1e-4f) wv += acc[k] / peak[k];
+                if (wv > 0f && wv >= threshold) { region.vertIndex.Add(v); region.weight.Add(Mathf.Clamp01(wv)); }
+            }
+
+            System.Text.StringBuilder sb = new System.Text.StringBuilder();
+            for (int k = 0; k < K; k++)
+            {
+                if (k > 0) sb.Append(", ");
+                sb.Append(boneNames[k]);
+                if (!found[k]) sb.Append(" (not on this mesh)");
+                else if (peak[k] <= 1e-4f) sb.Append(" (no skin weight)");
+                else sb.Append(" reaches ").Append((peak[k] * 100f).ToString("0")).Append("%");
+            }
+            lastPickReport = sb.ToString();
+            Debug.Log("[Squish] group pick for '" + region.name + "' on '" + smr.name + "' ("
+                + (full ? "all influences" : "first 4 influences") + ", threshold "
+                + (threshold * 100f).ToString("0") + "% of each group's peak): " + lastPickReport
+                + " -> " + region.vertIndex.Count + " verts");
+        }
+
+        static void AddInfluence(float[] acc, List<int>[] groupsOf, int bone, float w)
+        {
+            if (w <= 0f || bone < 0 || bone >= groupsOf.Length) return;
+            List<int> g = groupsOf[bone];
+            if (g == null) return;
+            for (int i = 0; i < g.Count; i++) acc[g[i]] += w;
+        }
+
+        static void AddLegacy(float[] acc, List<int>[] groupsOf, BoneWeight b)
+        {
+            AddInfluence(acc, groupsOf, b.boneIndex0, b.weight0);
+            AddInfluence(acc, groupsOf, b.boneIndex1, b.weight1);
+            AddInfluence(acc, groupsOf, b.boneIndex2, b.weight2);
+            AddInfluence(acc, groupsOf, b.boneIndex3, b.weight3);
         }
 
         // Derive which bones "own" a painted region: accumulate each bone's skin weight
@@ -1098,17 +1243,27 @@ namespace SoftBodySuite.Squish
         {
             List<string> names = new List<string>();
             if (smr == null || smr.sharedMesh == null) return names;
-            BoneWeight[] bw = smr.sharedMesh.boneWeights;
+            Mesh mesh = smr.sharedMesh;
             bool[] used = new bool[smr.bones.Length];
-            for (int i = 0; i < bw.Length; i++)
+            var all = mesh.GetAllBoneWeights();
+            if (all.Length > 0)
             {
-                if (bw[i].weight0 > 0.01f && bw[i].boneIndex0 < used.Length) used[bw[i].boneIndex0] = true;
-                if (bw[i].weight1 > 0.01f && bw[i].boneIndex1 < used.Length) used[bw[i].boneIndex1] = true;
-                if (bw[i].weight2 > 0.01f && bw[i].boneIndex2 < used.Length) used[bw[i].boneIndex2] = true;
-                if (bw[i].weight3 > 0.01f && bw[i].boneIndex3 < used.Length) used[bw[i].boneIndex3] = true;
+                for (int i = 0; i < all.Length; i++)
+                    if (all[i].weight > 0.01f && all[i].boneIndex >= 0 && all[i].boneIndex < used.Length) used[all[i].boneIndex] = true;
+            }
+            else
+            {
+                BoneWeight[] bw = mesh.boneWeights;
+                for (int i = 0; i < bw.Length; i++)
+                {
+                    if (bw[i].weight0 > 0.01f && bw[i].boneIndex0 < used.Length) used[bw[i].boneIndex0] = true;
+                    if (bw[i].weight1 > 0.01f && bw[i].boneIndex1 < used.Length) used[bw[i].boneIndex1] = true;
+                    if (bw[i].weight2 > 0.01f && bw[i].boneIndex2 < used.Length) used[bw[i].boneIndex2] = true;
+                    if (bw[i].weight3 > 0.01f && bw[i].boneIndex3 < used.Length) used[bw[i].boneIndex3] = true;
+                }
             }
             for (int b = 0; b < used.Length; b++)
-                if (used[b] && smr.bones[b] != null) names.Add(smr.bones[b].name);
+                if (used[b] && smr.bones[b] != null && !names.Contains(smr.bones[b].name)) names.Add(smr.bones[b].name);
             names.Sort();
             return names;
         }
@@ -1170,11 +1325,15 @@ namespace SoftBodySuite.Squish
             smr.BakeMesh(tmp);
             Vector3[] verts = tmp.vertices;
             Transform tr = smr.transform;
+            // a scaled renderer's bake is already world sized when Unity skins it: position and
+            // rotation only
+            bool sScaled = ProxyScale.Scaled(ProxyScale.BakeScale(smr, tr.lossyScale, skin));
+            Matrix4x4 sM = sScaled ? ProxyScale.BakeToWorld(tr) : Matrix4x4.identity;
             for (int i = 0; i < region.vertIndex.Count; i++)
             {
                 int vi = region.vertIndex[i];
                 if (vi >= verts.Length) continue;
-                Vector3 wp = tr.TransformPoint(verts[vi]);
+                Vector3 wp = sScaled ? sM.MultiplyPoint3x4(verts[vi]) : tr.TransformPoint(verts[vi]);
                 pts.Add(new Vector4(wp.x, wp.y, wp.z, region.weight[i]));
             }
             Object.Destroy(tmp);
@@ -1193,6 +1352,8 @@ namespace SoftBodySuite.Squish
             target.BakeMesh(tmp);
             Vector3[] tv = tmp.vertices;
             Transform tt = target.transform;
+            bool tScaled = ProxyScale.Scaled(ProxyScale.BakeScale(target, tt.lossyScale));
+            Matrix4x4 tM = tScaled ? ProxyScale.BakeToWorld(tt) : Matrix4x4.identity;
 
             float cell = Mathf.Max(0.005f, radius);
             Dictionary<long, List<int>> hash = new Dictionary<long, List<int>>();
@@ -1207,7 +1368,7 @@ namespace SoftBodySuite.Squish
             float r2 = radius * radius;
             for (int i = 0; i < tv.Length; i++)
             {
-                Vector3 wp = tt.TransformPoint(tv[i]);
+                Vector3 wp = tScaled ? tM.MultiplyPoint3x4(tv[i]) : tt.TransformPoint(tv[i]);
                 int cx = Mathf.FloorToInt(wp.x / cell), cy = Mathf.FloorToInt(wp.y / cell), cz = Mathf.FloorToInt(wp.z / cell);
                 float best = 0f;
                 for (int dx = -1; dx <= 1; dx++)
@@ -1387,7 +1548,9 @@ namespace SoftBodySuite.Squish
                         if (configRef.meshes[m] != null && configRef.meshes[m].enabled &&
                             configRef.meshes[m].mesh == r.name) { isBody = true; break; }
                 if (isBody) continue;
-                // any studio's body proxy lives on the mesh it deforms: that's a body, not cloth
+                // switched off for the guard in the garment list
+                if (settingsRef != null && !ClothRules.Guards(settingsRef.cloth, r.name)) continue;
+                // any studio's body proxy lives on the mesh it deforms, and that's a body, not cloth
                 if (r.transform.Find(r.name + "_SquishProxy") != null ||
                     r.transform.Find(r.name + "_JelloProxy") != null ||
                     r.transform.Find(r.name + "_WobbleProxy") != null ||
@@ -1426,7 +1589,11 @@ namespace SoftBodySuite.Squish
             int n = clipScratch.Count;
             if (n < 3) return false;
             if (t.gv == null || t.gv.Length != n) { t.gv = new Vector3[n]; t.gn = new Vector3[n]; t.bV = null; }
-            Matrix4x4 M = go.transform.worldToLocalMatrix * space.localToWorldMatrix;
+            // a garment's own bake is world sized when it is scaled and skinned; a jell-o
+            // follower's mesh is drawn by a transform that is already unscaled. An unskinned
+            // garment's bake and follower are both in mesh space: the full matrix.
+            Matrix4x4 M = go.transform.worldToLocalMatrix
+                * (ProxyScale.Scaled(ProxyScale.BakeScale(t.smr, space.lossyScale, t.skin)) ? ProxyScale.BakeToWorld(space) : space.localToWorldMatrix);
             for (int i = 0; i < n; i++) t.gv[i] = M.MultiplyPoint3x4(clipScratch[i]);
             src.GetNormals(clipScratch);
             if (clipScratch.Count == n) for (int i = 0; i < n; i++) t.gn[i] = M.MultiplyVector(clipScratch[i]);
@@ -1561,14 +1728,18 @@ namespace SoftBodySuite.Squish
             float rimFade = Mathf.Max(0f, settingsRef.cloth.guard.rimFade);
             // re-bind when the shape of the problem changes (slider moves are quantised so a
             // drag doesn't rebind every tick)
-            int qr = Mathf.RoundToInt(range * 1000f), qc = Mathf.RoundToInt(clear * 1000f);
-            if (clipBound && (qr != clipLastRange || qc != clipLastClear)) { clipBindT = 0.4f; clipLastRange = qr; clipLastClear = qc; }
+            int qr = Mathf.RoundToInt(range * 1000f), qc = Mathf.RoundToInt(clear * 1000f), qf = Mathf.RoundToInt(rimFade * 1000f);
+            if (clipBound && (qr != clipLastRange || qc != clipLastClear || qf != clipLastRim)) { clipBindT = 0.4f; clipLastRange = qr; clipLastClear = qc; clipLastRim = qf; }
             if (clipBindT > 0f) { clipBindT -= Time.deltaTime; if (clipBindT <= 0f) ClipGuardInvalidate(); }
+            // the garment list changed which meshes the guard may use: pick the targets again
+            int gsig = ClothRules.GuardSignature(settingsRef.cloth);
+            if (clipBound && gsig != clipLastSig) ClipGuardInvalidate();
             if (!clipBound)
             {
                 BuildClipPaint(range);
                 CollectClipTargets();
-                clipLastRange = qr; clipLastClear = qc;
+                clipLastRange = qr; clipLastClear = qc; clipLastRim = qf;
+                clipLastSig = gsig;
                 clipBound = true;
             }
             // bind at most ONE garment per frame: binding several thousand verts against

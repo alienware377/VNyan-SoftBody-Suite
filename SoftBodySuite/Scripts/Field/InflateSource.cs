@@ -105,12 +105,17 @@ namespace SoftBodySuite.Field
             schema.AddSection(S);
 
             schema.AddToggle(S, "fx_inflate_on", "Inflate", false, GetOn, SetOn);
-            schema.Tooltip("fx_inflate_on", "Internal pressure: flesh away from the contact swells "
-                + "as the contact squashes it.");
+            schema.Tooltip("fx_inflate_on",
+                "On: when flesh is pressed in, the rest of the region swells outward as if filled with air. "
+                + "Off: no swelling. Needs Pressure above 0 and something pressing the flesh. Works together "
+                + "with: Intensity (Field \u00b7 Contact): the swell grows with how deep the dent is, and no "
+                + "dent means no swell.");
 
             schema.AddSlider(S, "fx_inflate", "Pressure", 0f, 3f, 1.0f, GetPressure, SetPressure);
-            schema.Tooltip("fx_inflate", "Strength of the swell. Scaled by the cage/render area "
-                + "ratio so it means the same thing whatever fraction of the mesh is painted.");
+            schema.Tooltip("fx_inflate",
+                "How much the rest of the region swells when part of it is pressed in. Higher: a bigger "
+                + "balloon-like swell away from the dent. Lower: a smaller one. 0 = no swell. Too high: the "
+                + "region puffs up like a balloon. The swell is stronger the deeper the dent is.");
         }
 
         static float GetOn(SoftBodySuite.FieldRegion r) { return r.inflateEnable; }

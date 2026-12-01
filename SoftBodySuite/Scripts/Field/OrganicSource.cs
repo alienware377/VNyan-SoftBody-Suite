@@ -225,29 +225,54 @@ namespace SoftBodySuite.Field
 
             schema.AddToggle(sec, "fx_organic_on", "Organic Squash", false, GetOn, SetOn);
             schema.Tooltip("fx_organic_on",
-                "Cartoon squash & stretch driven by the body's own movement. Nothing has to touch you.");
+                "On: the painted flesh squashes and stretches like cartoon flesh as the body moves, even with "
+                + "nothing touching it, and colliders dent it in a softer way. Off: no squash. While on, "
+                + "Collision Strength and Collision Softness take over from the Field \u00b7 Contact settings "
+                + "Intensity, Shape Smoothing, Spread, Contact Hardness and Lateral Flow.");
 
             schema.AddSlider(sec, "fx_sqintensity", "Squish Intensity", 0f, 2f, 1.2f, GetSq, SetSq);
-            schema.Tooltip("fx_sqintensity", "How hard the flesh compresses along the direction it is travelling.");
+            schema.Tooltip("fx_sqintensity",
+                "How hard the flesh squashes along the way the body is moving, and bulges sideways. Higher: "
+                + "stronger cartoon squash. Lower: calmer. 0 = no squash. It never squashes below 40 percent of "
+                + "its size. A body that stands still shows nothing. Works together with: Velocity Influence "
+                + "and Direction Influence, which scale it too.");
 
             schema.AddSlider(sec, "fx_dirinf", "Direction Influence", 0f, 1f, 0.7f, GetDir, SetDir);
-            schema.Tooltip("fx_dirinf", "Weight of the directional squash. Volume is preserved across the whole slider.");
+            schema.Tooltip("fx_dirinf",
+                "How much of the squash and stretch is actually applied. Higher: the full directional squash. "
+                + "Lower: a weaker version. 0 = no squash at all. It scales the same movement as Squish "
+                + "Intensity and Velocity Influence.");
 
             schema.AddSlider(sec, "fx_colstrength", "Collision Strength", 0f, 2f, 1.2f, GetColStr, SetColStr);
-            schema.Tooltip("fx_colstrength", "How much the flesh yields to a collider while this effect is on.");
+            schema.Tooltip("fx_colstrength",
+                "How deep flesh gives way when a collider presses it while Organic Squash is on. It takes the "
+                + "place of Intensity (Field \u00b7 Contact). Higher: deeper dent. 0 = colliders leave no dent. "
+                + "Works together with: Stiffness, which cuts how much of this the flesh actually gives.");
 
             schema.AddSlider(sec, "fx_colsoftness", "Collision Softness", 0f, 1f, 0.55f, GetColSoft, SetColSoft);
             schema.Tooltip("fx_colsoftness",
-                "Organic softness of the contact: rounds the footprint, widens the halo and allows a little overlap.");
+                "How soft and wide the press-in feels while Organic Squash is on. Higher: a rounder, wider "
+                + "dent, a wider ring around it and a little overlap allowed. Lower: a tight, firm dent. It "
+                + "sets Shape Smoothing, Spread and Contact Hardness (Field \u00b7 Contact) for this effect.");
 
             schema.AddSlider(sec, "fx_stiffness01", "Stiffness", 0f, 1f, 0.6f, GetStiff, SetStiff);
-            schema.Tooltip("fx_stiffness01", "0 = soft fat, 1 = rigid. The deformation is strongest where stiffness is low.");
+            schema.Tooltip("fx_stiffness01",
+                "How firm the flesh is under Organic Squash. Lower: soft fat that squashes and dents easily. "
+                + "Higher: firmer, moves less. 1 = rigid: no squash, no dent and no jiggle from this effect. It "
+                + "scales down Squish Intensity, Collision Strength and Jiggle.");
 
             schema.AddSlider(sec, "fx_velinf", "Velocity Influence", 0f, 1f, 1f, GetVel, SetVel);
-            schema.Tooltip("fx_velinf", "Overall attenuator of the velocity squash.");
+            schema.Tooltip("fx_velinf",
+                "How much her body speed feeds the squash. Higher: faster movement squashes more. Lower: "
+                + "speed matters less. 0 = no squash from movement (colliders still dent the flesh). It "
+                + "multiplies Squish Intensity.");
 
             schema.AddSlider(sec, "fx_orgjig", "Jiggle", 0f, 2f, 0.5f, GetJig, SetJig);
-            schema.Tooltip("fx_orgjig", "Secondary wobble of freshly struck flesh.");
+            schema.Tooltip("fx_orgjig",
+                "A small shiver in flesh that was just struck, after a hit. Higher: more shiver. 0 = off. It "
+                + "only appears near a contact and rides on shake energy. Works together with: Impact "
+                + "Sensitivity (Field \u00b7 Impulse): that energy only exists with the Cartoon Flesh preset, or "
+                + "when Ripple or Fat Jiggle is switched on.");
         }
 
         static float GetOn(SoftBodySuite.FieldRegion r) { return r.organicEnable; }

@@ -66,10 +66,6 @@ namespace SoftBodySuite
         public float turbulence = 0.0f;   // organic noise wobble
         public float turbSize = 0.5f;     // turbulence feature size
 
-        // ----- surface -----
-        public float cellulite = 0.0f;    // static noise displacement along the normal
-        public float celluliteSize = 0.5f;// noise feature size
-
         // ----- squish (collision) -----
         public float squish = 1.0f;       // how strongly colliders push the surface in
         public float squishDepth = 0f;    // max squish depth in metres (0 = auto from region size)
@@ -90,6 +86,40 @@ namespace SoftBodySuite
         public float swayDamp = 0.35f;       // how quickly the swing settles
         public float twistSpeed = 1f;        // twist oscillation rate
         public float twistDamp = 0.35f;      // how quickly the twisting settles
+
+        // Clap: the area splits down the middle into two lobes that hang like pendulums. A
+        // bounce throws them up and apart, they swing back, knock together and bounce off.
+        public float clap = 0f;              // overall amount (0 = off)
+        public float clapLift = 1.4f;        // how hard an up/down bounce throws them
+        public float clapSpread = 0.5f;      // -1..1: above 0 they fly apart going up and clap on the
+                                             // way down; below 0 they squeeze together going up
+        public float clapForward = 0.2f;     // how much of the throw goes forward, away from the chest
+        public float clapLiftSpeed = 1f;     // up/down spring rate (1 = about 1.5 Hz)
+        public float clapLiftDamp = 0.6f;    // how quickly the up/down settles
+        public float clapSwingSpeed = 0.85f; // in/out swing rate (1 = about 1.3 Hz)
+        public float clapSwingDamp = 0.3f;   // how quickly the in/out swing settles
+        public float clapGap = 0f;           // room between them at rest before they touch (cm)
+        public float clapBounce = 0.55f;     // how much they bounce back off each other
+        public float clapSquash = 0.5f;      // how soft they are when they meet (more = flatter)
+        public float clapRipple = 0.4f;      // ripple across them on each hit
+        public float clapHang = 0.85f;       // 0 = each lobe moves as a block, 1 = top pinned, bottom swings
+        public float clapReach = 0.09f;      // highest they can be thrown, and furthest out (m)
+        public float clapDrop = 0.06f;       // lowest they can drop (m)
+        public float clapSnap = 0.85f;       // how hard they stop at the top and bottom (0 soft, 1 hard)
+        public float clapSlam = 1.6f;        // how much faster they come down than they went up
+        public float clapSide = 0.5f;        // how much side-to-side body motion swings them
+        public float clapMid = 0.15f;        // width of the strip in the middle that stays put
+        public float clapUneven = 0.2f;      // how differently the two sides move, so they never quite mirror
+        public float clapSmooth = 0.03f;     // smoothing on the body motion that drives them (s)
+        public float clapCircle = 1f;        // how wide a loop each one swings round (0 = off)
+        public float clapCircleDir = 1f;     // -1..1: 1 = up the middle and down the outside, -1 = the other way
+        // flesh wave: on every knock a dip rolls out over the skin of each half, from where they
+        // meet out to the outer edge. Sizes are in widths of a half, measured along the skin
+        public float clapWave = 0f;          // how deep the wave is (0 = off)
+        public float clapWaveSpeed = 2.5f;   // how fast it rolls out, in widths of a half per second
+        public float clapWaveWidth = 0.3f;   // how wide the dip is
+        public float clapWaveReach = 1.4f;   // how far out it gets before it is gone
+        public float clapWaveFade = 0.4f;    // how quickly it weakens on the way out, per width of a half
     }
 
     // Stage 2, Jell-o: the XPBD solver on the remeshed cage.
@@ -104,6 +134,7 @@ namespace SoftBodySuite
         public float xStretch = 0.9f;     // distance-constraint stiffness (surface integrity)
         public float xAttach = 0.25f;     // soft pull back to the skinned shape
         public float xMaxStretch = 0.1f;  // hard leash from the skinned position (m at weight 1)
+        public float xTether = 0.25f;     // how much farther than at rest a point may get from its nearest held point (1 = off)
         public float xPressure = 1.2f;    // displaced volume re-inflates the rest of the region
         public float xGrid = 0.006f;      // solver grid size (m): node coarsening cell
         public float xGridMin = 0.002f;   // adaptive grid: cell size where edges are smallest
@@ -348,22 +379,18 @@ namespace SoftBodySuite
         // ----- remeshed sim cage -----
         public float useRemesh = 0f;
         public float remeshSize = 0.008f;   // cage target edge length (m)
-        public float remeshPasses = 4f;     // isotropic remesh iterations
+        public float remeshPasses = 5f;     // isotropic remesh iterations (5 is the fewest the build runs)
         public float projAvg = 0f;          // Laplacian passes on the cage displacement before
                                             // projecting to the mesh (widens/softens)
         public float proxySmooth = 0f;      // peak/sharp-edge smoothing (Taubin) before projecting
+        public bool cagePieces = true;      // painted pieces that only meet through unpainted skin
+                                            // never share cage, solver nodes or projection
 
         // ----- boundary seam smoothing (painted <-> unpainted edge) -----
         public float seamLevel = 0f;        // smoothing strength (Laplacian passes in the band)
         public float seamRange = 0f;        // band half-width (m)
         public float seamMaxStretch = 0f;   // cap (m) on how far seam smoothing may drag a vert
 
-        // ----- contact boost / slap (2nd-level squish, cage mode) -----
-        public float boostStrength = 0f;    // extra push-out = residual penetration * strength
-        public float boostSpread = 6f;      // diffusion passes over the cage (soft dent shoulder)
-        public float boostMax = 0.05f;      // cap on added depth (m)
-        public float slapSens = 0.6f;       // approach-speed threshold (m/s of penetration growth)
-        public float slapPower = 0f;        // impulse strength for fast hits (0 = off)
     }
 
     // Stage 4 owns its own cage, at its own density, with its own diagnostics.
@@ -383,6 +410,7 @@ namespace SoftBodySuite
         public float remeshPasses = 8f;        // isotropic remesh iterations
         public float projAvg = 0f;             // Laplacian passes on the cage displacement
         public float proxySmooth = 0f;         // peak/sharp-edge smoothing before projecting
+        public bool cagePieces = true;         // separate painted pieces never share cage or projection
         public bool warnOnEdgeDrift = true;    // log when the cage's real edge != remeshSize
         public bool diagIdentityWatch = false; // per-frame bit-equality check at sfxMix 0
     }
@@ -442,6 +470,13 @@ namespace SoftBodySuite
         public float guardStrength = 1f;     // 0..1 blend of the push
         public float guardSunk = 0f;         // cloth the model itself has sunk into the skin, up to this deep (m),
                                              // is watched too and lifted just above the skin, moving or not
+        // TIGHT FIT: cloth resting within tightReach of the skin rides the finished body
+        // exactly (rebuilt on it each frame) instead of the follow's smoothed copy plus the
+        // safety margins above. Opt in; off = the clothes pass is unchanged.
+        public bool tightFit = false;
+        public float tightGap = 0.001f;      // least gap kept over the skin (m), never more than the cloth rested at
+        public float tightReach = 0.01f;     // cloth resting nearer than this (half of it in full) counts as tight (m)
+        public float tightCurve = 1f;        // how much room to leave for curved skin under a flat cloth edge (0 = none)
     }
 
     public class ClothGuard
@@ -454,20 +489,107 @@ namespace SoftBodySuite
         public float rimFade = 0.02f;      // fade the guard out this far from a garment's rim/hem
     }
 
-    // Per-garment override. Absent = use the suite default mode.
+    // Per-garment choice of which clothes effects touch one mesh, keyed by renderer name
+    // (the same key hiddenMeshes uses). A mesh with no entry gets both effects, each still
+    // gated by its own master switch (cloth.follow.enabled, cloth.guard.enabled), which is
+    // exactly how every garment behaved before this list existed.
     public class ClothGarment
     {
         public string mesh = "";
-        public ClothMode mode = ClothMode.Follow;
+        public ClothMode mode = ClothMode.Both;
     }
 
     public class ClothSettings
     {
         public bool enabled = false;
+        // Kept so older files and presets still load. It does not decide anything: an absent
+        // garment entry always means "both, as the master switches say". Reading it would
+        // make a config migrated with only the guard on stop following the day follow is
+        // switched on.
         public ClothMode defaultMode = ClothMode.Follow;
         public ClothFollow follow = new ClothFollow();
         public ClothGuard guard = new ClothGuard();
         public List<ClothGarment> garments = new List<ClothGarment>();
+    }
+
+    // Reads and edits the per-garment list. ClothMode is a flag pair (Follow = 1, Guard = 2).
+    public static class ClothRules
+    {
+        static ClothGarment Find(ClothSettings c, string mesh)
+        {
+            List<ClothGarment> l = c != null ? c.garments : null;
+            if (l == null || mesh == null) return null;
+            for (int i = 0; i < l.Count; i++)
+            {
+                ClothGarment g = l[i];
+                if (g != null && g.mesh == mesh) return g;
+            }
+            return null;
+        }
+
+        public static ClothMode ModeOf(ClothSettings c, string mesh)
+        {
+            ClothGarment g = Find(c, mesh);
+            return g != null ? g.mode : ClothMode.Both;
+        }
+
+        public static bool Follows(ClothSettings c, string mesh)
+        {
+            return ((int)ModeOf(c, mesh) & (int)ClothMode.Follow) != 0;
+        }
+
+        public static bool Guards(ClothSettings c, string mesh)
+        {
+            return ((int)ModeOf(c, mesh) & (int)ClothMode.Guard) != 0;
+        }
+
+        // Both is the same as having no entry, so it removes the entry and keeps the file small.
+        public static void SetMode(ClothSettings c, string mesh, ClothMode mode)
+        {
+            if (c == null || string.IsNullOrEmpty(mesh)) return;
+            // build a fresh list and swap it in, so a reader on another thread never sees
+            // the old one change under it
+            List<ClothGarment> next = new List<ClothGarment>();
+            if (c.garments != null)
+                for (int i = 0; i < c.garments.Count; i++)
+                    if (c.garments[i] != null && c.garments[i].mesh != mesh) next.Add(c.garments[i]);
+            if (mode != ClothMode.Both)
+            {
+                ClothGarment g = new ClothGarment();
+                g.mesh = mesh; g.mode = mode;
+                next.Add(g);
+            }
+            c.garments = next;
+        }
+
+        // how many garments differ from the default
+        public static int Count(ClothSettings c)
+        {
+            int n = 0;
+            if (c != null && c.garments != null)
+                for (int i = 0; i < c.garments.Count; i++)
+                    if (c.garments[i] != null && c.garments[i].mode != ClothMode.Both) n++;
+            return n;
+        }
+
+        // A number that changes when the set of garments the guard skips changes, so the
+        // guard can rebind without being told. Follow-only edits do not move it.
+        public static int GuardSignature(ClothSettings c)
+        {
+            int h = 0;
+            if (c == null || c.garments == null) return h;
+            unchecked
+            {
+                for (int i = 0; i < c.garments.Count; i++)
+                {
+                    ClothGarment g = c.garments[i];
+                    if (g == null || g.mesh == null) continue;
+                    if (((int)g.mode & (int)ClothMode.Guard) != 0) continue;
+                    h = h * 31 + g.mesh.GetHashCode() + 7;
+                }
+            }
+            return h;
+        }
     }
 
     // What the two overall-jiggle sliders resolve to this frame. Plain statics so the

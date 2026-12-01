@@ -9,7 +9,7 @@ param([Parameter(Mandatory=$true)][string]$Version)
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
-$out  = Join-Path 'C:\Temp\sbs-build' "VNyan-SoftBody-Suite-v$Version.zip"
+$out  = Join-Path $env:TEMP "VNyan-SoftBody-Suite-v$Version.zip"
 
 # published path -> source file
 $items = [ordered]@{

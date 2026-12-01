@@ -188,39 +188,61 @@ namespace SoftBodySuite.Field
             schema.AddSection(S);
 
             schema.AddToggle(S, "fx_pen_on", "Penetration", false, GetOn, SetOn);
-            schema.Tooltip("fx_pen_on", "Channel behaviour: the walls open around the axis, grip "
-                + "it, and follow it. Wants a cage edge of 6 mm or finer.");
+            schema.Tooltip("fx_pen_on",
+                "On: an object pushed into the flesh opens a channel whose walls hug it and drag along with "
+                + "movement. Off: no channel effect. Needs a collider inside the painted region. Works together "
+                + "with: Cage Edge (Field \u00b7 Cage): it works best at 6 mm or finer, or the opening looks "
+                + "faceted.");
 
             schema.AddSlider(S, "fx_grip", "Grip Intensity", 0f, 2f, 1.5f, GetGrip, SetGrip);
-            schema.Tooltip("fx_grip", "How strongly the surrounding flesh follows the axis.");
+            schema.Tooltip("fx_grip",
+                "While something is inside the opening, the flesh around it is dragged back against her own "
+                + "movement, like skin lagging behind. Higher: more drag. 0 = no drag (the opening still "
+                + "forms). It only shows while she moves. Tightness scales it and Reach limits it.");
 
             schema.AddSlider(S, "fx_tight", "Tightness", 0f, 1f, 0.9f, GetTight, SetTight);
-            schema.Tooltip("fx_tight", "How closely the flesh sticks to the axis's motion.");
+            schema.Tooltip("fx_tight",
+                "How firmly the flesh around the opening holds. Higher: a stronger grip. Lower: looser. 0 = "
+                + "it still keeps about a third of the grip, it never lets go fully. Works together with: Grip "
+                + "Intensity, which it multiplies.");
 
             schema.AddSlider(S, "fx_reach", "Reach", 0.002f, 0.3f, 0.025f, GetReach, SetReach);
-            schema.Tooltip("fx_reach", "Distance the grip extends and, doubled, the cap on how "
-                + "far skin is dragged before it slips.");
+            schema.Tooltip("fx_reach",
+                "The most the skin is dragged before it slips, in metres: double this value, never less than "
+                + "6 mm. 0.025 = up to 5 cm. Higher: skin follows further. Lower: it slips sooner. It rarely "
+                + "shows unless she moves fast, because each frame's drag is small.");
 
             schema.AddSlider(S, "fx_clench", "Clench Amount", 0f, 1f, 0.5f, GetClench, SetClench);
-            schema.Tooltip("fx_clench", "Amplitude of the pulsing squeeze.");
+            schema.Tooltip("fx_clench",
+                "A pulsing squeeze on the grip. Higher: stronger pulses. 0 = a steady grip. It works on the "
+                + "drag, so it only shows while she moves. The pulse rate is set by Clench Speed.");
 
             schema.AddSlider(S, "fx_clenchspd", "Clench Speed", 0f, 20f, 5f, GetClenchSpd, SetClenchSpd);
-            schema.Tooltip("fx_clenchspd", "Pulses per second of the squeeze.");
+            schema.Tooltip("fx_clenchspd",
+                "How fast the squeeze pulses, in pulses per second. 5 = five pulses a second. 0 = no pulsing. "
+                + "Only matters when Clench Amount is above 0.");
 
             schema.AddSlider(S, "fx_penjig", "Jiggle", 0f, 2f, 0.3f, GetJiggle, SetJiggle);
-            schema.Tooltip("fx_penjig", "Secondary noise on the nearby flesh, driven by the shared "
-                + "excitation envelope, so it answers the push instead of running constantly.");
+            schema.Tooltip("fx_penjig",
+                "A small shiver of the flesh near the opening after something pushes in. Higher: more shiver. "
+                + "0 = off. Works together with: Impact Sensitivity (Field \u00b7 Impulse): it rides on that shake "
+                + "energy, which only exists with a Penetration preset or when Ripple or Fat Jiggle is on.");
 
             schema.AddSlider(S, "fx_wet", "Wetness", 0f, 1f, 0.4f, GetWet, SetWet);
-            schema.Tooltip("fx_wet", "Computed and published for a future shader consumer. It does "
-                + "NOT write vertex colour, because that would change how avatars using vertex "
-                + "colour in their shaders look. Nothing reads it yet.");
+            schema.Tooltip("fx_wet",
+                "Meant to give a wet look, but it changes nothing you can see yet: the value is worked out "
+                + "and nothing uses it. Moving it up or down makes no difference to the avatar.");
 
             schema.AddSlider(S, "fx_penoffset", "Collision Offset", 0f, 0.2f, 0.004f, GetOffset, SetOffset);
-            schema.Tooltip("fx_penoffset", "Minimum clearance kept above the axis (the anti-clip cap).");
+            schema.Tooltip("fx_penoffset",
+                "Space kept between the flesh and the object inside, in metres. 0.004 = 4 mm. Higher: a wider "
+                + "opening. Lower: walls hug the object closely. 0 = flesh touches it. Too high: a big hole. "
+                + "Needs a fine cage (Cage Edge, Field \u00b7 Cage) or tiny values look faceted.");
 
             schema.AddSlider(S, "fx_pensm", "Smoothing", 0f, 10f, 3f, GetSmoothing, SetSmoothing);
-            schema.Tooltip("fx_pensm", "Final smoothing of the whole channel deformation.");
+            schema.Tooltip("fx_pensm",
+                "Smooths the whole channel. Higher: rounder, softer walls but less sharp detail. 0 = off. "
+                + "Costs a little fps at high values.");
         }
 
         static float GetOn(SoftBodySuite.FieldRegion r) { return r.penEnable; }

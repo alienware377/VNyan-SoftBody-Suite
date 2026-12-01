@@ -7,6 +7,19 @@ nested/overlapping bone chains, dense sub-millimeter detail geometry, and any `.
 without re-rigging. Blendshapes and face tracking keep working, because everything happens
 after the skinning bake.
 
+## What's new in 3.1
+
+- A tidier window: every switch is a green light, every sub-section folds out on its own, and
+  every setting has a `?` in plain words that says what you will see and which other settings
+  it works with.
+- Garment list: choose Off, Follow, Guard or Both for each piece of clothing, so hair and props
+  stay out of it and cost nothing.
+- Tight fit keeps snug clothes on the moving skin, with a gap you set in millimetres.
+- Clap: two halves that swing like pendulums, knock together and send a wave across the skin.
+- Much lighter on slower or busy PCs, and it no longer drops to a slideshow while you game and
+  stream on the same machine.
+- Show / hide sim cage, the sharpness view and a long list of other controls work again.
+
 ## What's new in Soft Body Suite 3
 
 - A fourth stage, Field. Every painted region gets its own remeshed cage and its own
@@ -48,7 +61,7 @@ after the skinning bake.
 skinned mesh → Wobble → Jell-o → Squish → Field → Clothes
 ```
 
-Every stage has an on/off tick in its section title (for the Field stage it is the
+Every stage has an on/off light in its section title (for the Field stage it is the
 **Field · Master** header), and **Field Mix** sets how much of the field each region gets.
 Turn any stage off and the rest keep working, and the clothes keep following. Jell-o always runs in the background (with its
 simulation off it simply passes the body through), because the clothes are fitted from it.
@@ -74,17 +87,17 @@ simulation off it simply passes the body through), because the clothes are fitte
 
 ## Quick Start
 
-1. Download **`VNyan-SoftBody-Suite-v3.0.0.zip`** from
+1. Download **`VNyan-SoftBody-Suite-v3.1.0.zip`** from
    [Releases](https://github.com/alienware377/VNyan-SoftBody-Suite/releases), unzip it,
    close VNyan and run **`install.bat`**. It looks for VNyan by itself and asks you to
    confirm, or asks you to **open your VNyan folder** (the one with `VNyan.exe` inside).
    Prefer doing it by hand? See [INSTALL](docs/INSTALL.md).
-2. Start VNyan, open **Soft Body Suite** from the plugins menu and tick **On**.
+2. Start VNyan, open **Soft Body Suite** from the plugins menu and switch **On**.
 3. In **Mesh & Region**, pick your body mesh, enable it, and paint a region
    (or pick bone groups).
 4. In **Colliders**, add a mesh collider. Then open **Wobble**, **Jell-o** or **Squish**
-   and tick the ones you want.
-5. For the new Field stage, tick **Field · Master** at the bottom of the window, raise
+   and switch on the ones you want.
+5. For the Field stage, switch on **Field · Master**, raise
    **Field Mix** for your region, and try a button in **Field · Presets**.
 
 **Upgrading from the classic Soft Body Suite (v2)?** The installer moves the classic plugin

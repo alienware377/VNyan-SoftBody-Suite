@@ -152,8 +152,15 @@ namespace SoftBodySuite.Field
             // corrective smooth and the anti-clip both read a normal that already
             // includes the dent; feeding them the rest normal moves flesh the wrong way
             // on any contact steep enough to matter.
-            BuildDeformed(f, n);
-            RecomputeDeformedNormals(ctx, f, n);
+            // Of the passes below only the anti-clip reads f.nrm (the corrective smooth
+            // blurs positions, the self-contact above made its own), and f.nrm is filled
+            // afresh from the cage at the start of every solve. A frame without the
+            // anti-clip skips the position sum and the triangle walk altogether.
+            if ((flags & FieldPostFlags.AntiClip) != 0 && ctx.col != null)
+            {
+                BuildDeformed(f, n);
+                RecomputeDeformedNormals(ctx, f, n);
+            }
 
             // ---- d) corrective smooth ----
             // Blurs the positions, not the displacement, then mixes back only inside the
@@ -243,11 +250,13 @@ namespace SoftBodySuite.Field
                 int wi = ScaledIters(sm, ctx.dens);
                 if (wi > 0)
                 {
+                    bool check = WaveCheckBegin(f.dispWave, n);
                     sw.Reset(); sw.Start();
-                    ctx.blur.Blur(f.dispWave, f.mask, wi, 0.85f, smOut);
-                    System.Array.Copy(smOut, f.dispWave, n);
+                    // in place: the blur reads its input once, before the first round
+                    ctx.blur.Blur(f.dispWave, f.mask, wi, 0.85f, f.dispWave);
                     sw.Stop();
                     FieldDiag.Mark("post.wavesmooth", (float)sw.Elapsed.TotalMilliseconds);
+                    if (check) WaveCheckEnd(ctx, f, wi, n);
                 }
             }
 
@@ -259,6 +268,55 @@ namespace SoftBodySuite.Field
         }
 
         static readonly System.Diagnostics.Stopwatch swPost = new System.Diagnostics.Stopwatch();
+
+        // ---- self-check of the wave smoothing: the blur as it was (both channels in one
+        // loop, nothing kept between calls) against the one in use, on the same input.
+        // Due on the third smoothing of a session and then every 600th, the first 8 times,
+        // and only on a frame with some wave in it (an empty field proves nothing).
+        static int waveChecks, waveSince;
+        // per thread: each Field mesh solves on its own thread, and two checks must not share buffers
+        [System.ThreadStatic] static Vector3[] ckWaveIn;
+        [System.ThreadStatic] static Vector3[] ckWaveRef;
+
+        static bool WaveCheckBegin(Vector3[] disp, int n)
+        {
+            if (waveChecks >= 8) return false;
+            if (++waveSince < (waveChecks == 0 ? 3 : 600)) return false;
+            bool any = false;
+            for (int i = 0; i < n && !any; i++)
+                any = disp[i].x != 0f || disp[i].y != 0f || disp[i].z != 0f;
+            if (!any) return false;
+            if (ckWaveIn == null || ckWaveIn.Length < n) { ckWaveIn = new Vector3[n]; ckWaveRef = new Vector3[n]; }
+            System.Array.Copy(disp, ckWaveIn, n);
+            return true;
+        }
+
+        static void WaveCheckEnd(FieldContext ctx, DeformField f, int iters, int n)
+        {
+            waveSince = 0; waveChecks++;
+            ctx.blur.BlurRef(ckWaveIn, f.mask, iters, 0.85f, ckWaveRef);
+            int bad = 0; float largest = 0f;
+            Vector3[] got = f.dispWave;
+            for (int i = 0; i < n; i++)
+            {
+                bool d = CkGap(ckWaveRef[i].x, got[i].x, ref largest) | CkGap(ckWaveRef[i].y, got[i].y, ref largest)
+                       | CkGap(ckWaveRef[i].z, got[i].z, ref largest);
+                if (d) bad++;
+            }
+            SoftBodySuite.Field.FieldDiag.Check("[SoftBody] pass2 check 'field wave smooth': " + bad + " of " + n
+                + " differ (largest " + largest.ToString("G6", System.Globalization.CultureInfo.InvariantCulture) + " m)");
+            if (waveChecks >= 8) { ckWaveIn = null; ckWaveRef = null; }
+        }
+
+        // float == (so -0 matches +0); two NaNs count as the same
+        static bool CkGap(float a, float b, ref float largest)
+        {
+            if (a == b || (float.IsNaN(a) && float.IsNaN(b))) return false;
+            float d = System.Math.Abs(a - b);
+            if (float.IsNaN(d)) d = float.PositiveInfinity;
+            if (d > largest) largest = d;
+            return true;
+        }
 
         // pos + everything written so far: the geometry a later pass would be looking at
         // after every displacement so far. dispGuard is included because a second anti-clip

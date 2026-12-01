@@ -32,11 +32,9 @@ namespace SoftBodySuite.Field
         public static SoftBodySuite.SuiteConfig configRef;
         public static bool halfRate;
         public static bool halfRateLerp;
-        // Wired, forced false. The capture/solve split is designed for it (FieldContext
-        // may not hold a UnityEngine.Object precisely so the solve can move), but async
-        // is not enabled until the capture half has been measured: if capture is 60% of
-        // the frame, moving the other 40% off-thread buys a frame of latency for
-        // nothing. Do not flip this without the numbers from FieldDiag.Report().
+        // Async solve: the capture half stays on the main thread, the solve (which holds no
+        // UnityEngine.Object) can move to a worker for one frame of latency. Switched on
+        // by the Async Sim tick; a failed worker turns it off for the session (asyncBroken).
         public static bool asyncSim;
         public static bool debugDraw;
 
@@ -50,10 +48,25 @@ namespace SoftBodySuite.Field
         MeshRenderer mr;
         Mesh baked;                 // re-baked every frame
         Mesh display;               // what we render (topology copied once)
+        VertexStreams streams;      // null: display is written with the legacy setters
 
         Vector3[] bakedVerts;
         Vector3[] bakedNormals;
+        // the normals this frame's solve reads and publish hands out: the stage before's own
+        // array when it handed one over (the field never changes normals, so staging a copy
+        // of them was 770 KB of memcpy a frame for nothing), else bakedNormals
+        Vector3[] nrmIn;
         Vector3[] disp;             // per-render-vertex displacement accumulator
+
+        // Render verts the field can move: every region's projection target (RemeshCage.Project
+        // writes disp only there). disp is zero everywhere else, so the add and the copies of
+        // disp visit these instead of all of the body (see DispTouch).
+        readonly DispTouch touch = new DispTouch();
+        int[][] touchSrc = new int[4][];
+        // The verts the solve reads from its copy of the body (the cages' bind verts): only
+        // those are copied to the worker each frame
+        readonly VertGather gather = new VertGather();
+        int[][] bindSrc = new int[4][];
         readonly List<Vector3> scratch = new List<Vector3>();
 
         int[] weldOf;               // mesh vertex -> weld group id
@@ -89,11 +102,98 @@ namespace SoftBodySuite.Field
             // flesh motion is per region: thighs and breasts do not move together
             public Vector3 prevCentroidW, prevVel, prevAcc;
             public bool motionPrimed;
+            // projected into the render displacement by the last SolveAll
+            public bool projected;
         }
         readonly List<RegionSolver> solvers = new List<RegionSolver>();
         RegionSolver S0 { get { return solvers.Count > 0 ? solvers[0] : null; } }
+
+        // ---- cage view: the "Show / hide sim cage" button, in green and yellow ----
+        // One view per region cage, kept in step with showCage and with the solvers' cages
+        // every frame, so a rebuilt cage, a repaint or a region switched off never leaves one behind.
+        public static bool showCage;
+        const float CageVizLift = 0.003f;
+        class CageViz { public SoftBodySuite.Jello.RemeshCage cage; public GameObject go; public Mesh mesh; public Material[] mats; }
+        readonly List<CageViz> vizList = new List<CageViz>();
+        public int RegionCount { get { return solvers.Count; } }
+        public int CagePoints
+        {
+            get
+            {
+                int t = 0;
+                for (int i = 0; i < solvers.Count; i++) if (solvers[i].cage != null) t += solvers[i].cage.SimVertCount;
+                return t;
+            }
+        }
+        public int CagesBuilding
+        {
+            get
+            {
+                int t = 0;
+                for (int i = 0; i < solvers.Count; i++) if (solvers[i].cageBuilding != null) t++;
+                return t;
+            }
+        }
+
+        void DestroyViz(CageViz v)
+        {
+            if (v.go != null) { v.go.SetActive(false); Object.Destroy(v.go); }
+            if (v.mesh != null) Object.Destroy(v.mesh);
+            if (v.mats != null)
+                for (int i = 0; i < v.mats.Length; i++) if (v.mats[i] != null) Object.Destroy(v.mats[i]);
+        }
+
+        void DestroyAllViz()
+        {
+            for (int i = 0; i < vizList.Count; i++) DestroyViz(vizList[i]);
+            vizList.Clear();
+        }
+
+        void CageVizTick()
+        {
+            bool on = showCage && go != null && smr != null;
+            for (int i = vizList.Count - 1; i >= 0; i--)
+            {
+                CageViz v = vizList[i];
+                bool live = on && v.go != null;
+                if (live)
+                {
+                    live = false;
+                    for (int k = 0; k < solvers.Count; k++) if (solvers[k].cage == v.cage) { live = true; break; }
+                }
+                if (!live) { DestroyViz(v); vizList.RemoveAt(i); }
+            }
+            if (!on) return;
+            for (int k = 0; k < solvers.Count; k++)
+            {
+                SoftBodySuite.Jello.RemeshCage c = solvers[k].cage;
+                if (c == null) continue;
+                bool have = false;
+                for (int i = 0; i < vizList.Count; i++) if (vizList[i].cage == c) { have = true; break; }
+                if (have) continue;
+                Material[] mats = SoftBodySuite.Jello.RemeshCage.MakeVizMaterials();
+                if (mats == null) { showCage = false; Debug.LogWarning("[SfxField] cage view: no usable shader in this build"); return; }
+                CageViz nv = new CageViz();
+                nv.cage = c; nv.mats = mats;
+                nv.mesh = c.MakeVizMesh(new Color(0.1f, 0.75f, 0.35f), new Color(1f, 0.92f, 0.15f));
+                nv.go = new GameObject(smr.name + "_FieldCageViz");
+                nv.go.transform.SetParent(go.transform, false);
+                nv.go.AddComponent<MeshFilter>().sharedMesh = nv.mesh;
+                MeshRenderer r2 = nv.go.AddComponent<MeshRenderer>();
+                r2.sharedMaterials = mats;
+                r2.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+                r2.receiveShadows = false;
+                vizList.Add(nv);
+            }
+            Vector3[] bv = OutVerts, bn = OutNormals;
+            for (int i = 0; i < vizList.Count; i++) vizList[i].cage.UpdateViz(vizList[i].mesh, bv, bn, CageVizLift);
+        }
         int cageToken;
         float renderArea;
+        Vector3 areaScale;   // the renderer's bake scale when renderArea was measured
+        readonly SkinCheck skin = new SkinCheck();   // does Unity skin smr (see ProxyScale)
+        // the renderer's scale changed after attach: the display bounds are redone once
+        bool boundsStale, scaleLogged;
 
         GameObject avatarRef;
         Animator animRef;
@@ -144,14 +244,18 @@ namespace SoftBodySuite.Field
         // ---- diagnostics ----
         Vector3[] idInput;          // pre-field snapshot, only while identityWatch is on
         System.Diagnostics.Stopwatch swDbg = new System.Diagnostics.Stopwatch();
-        System.Diagnostics.Stopwatch swPass = new System.Diagnostics.Stopwatch();
         float msBake, msField, dbgLogT;
+
+        // What the last publish handed out: bakedVerts/bakedNormals, or on a pass-through
+        // frame the previous stage's own arrays. Read-only for everyone downstream.
+        Vector3[] outV, outN;
 
         public bool Alive { get { return smr != null && go != null; } }
         public int VertexCount { get { return bakedVerts != null ? bakedVerts.Length : 0; } }
-        public Vector3[] OutVerts { get { return bakedVerts; } }
-        public Vector3[] OutNormals { get { return bakedNormals; } }
-        public Vector3[] BaseVerts { get { return bakedVerts; } }
+        public Vector3[] OutVerts { get { return outV ?? bakedVerts; } }
+        public Vector3[] OutNormals { get { return outN ?? bakedNormals; } }
+        public Vector3[] BaseVerts { get { return OutVerts; } }
+        // the last field this proxy computed; it is not zeroed on frames that add nothing
         public Vector3[] Disp { get { return disp; } }
         public Transform Root { get { return go != null ? go.transform : null; } }
         // the first region's, for the callers that predate one-solver-per-region
@@ -166,6 +270,19 @@ namespace SoftBodySuite.Field
             if (mr != null && mr.enabled != v) mr.enabled = v;
         }
 
+        // keeps the proxy at the inverse of the renderer's world scale (see ProxyScale)
+        // every frame, so a scale change after attach is followed
+        public void SyncScale()
+        {
+            if (go == null || smr == null) return;
+            Vector3 ls = smr.transform.lossyScale;
+            if (!ProxyScale.Sync(go.transform, ProxyScale.BakeScale(smr, ls, skin))) return;
+            boundsStale = true;   // pass-through frames would keep the old size
+            if (scaleLogged) return;
+            scaleLogged = true;
+            Debug.Log("[SfxField] '" + smr.name + "' scale changed after attach: lossyScale=" + ls.ToString("0.###"));
+        }
+
         // ==================================================================
         // attach / detach
         // ==================================================================
@@ -175,6 +292,7 @@ namespace SoftBodySuite.Field
         {
             Detach();
             smr = target; cfg = meshCfg;
+            skin.Forget();
             if (smr == null || smr.sharedMesh == null) return;
 
             baked = new Mesh(); baked.MarkDynamic();
@@ -182,6 +300,9 @@ namespace SoftBodySuite.Field
             display = Object.Instantiate(baked);
             display.MarkDynamic();
             display.name = smr.name + "_field";
+            // positions and normals in streams of their own when that uploads faster
+            // (decided once, checked bit for bit, else the legacy setters on a fresh copy)
+            streams = VertexStreams.Prepare(baked, ref display, VertexStreams.FieldKind);
 
             int n = display.vertexCount;
             bakedVerts = new Vector3[n];
@@ -194,6 +315,7 @@ namespace SoftBodySuite.Field
             go.transform.localPosition = Vector3.zero;
             go.transform.localRotation = Quaternion.identity;
             go.transform.localScale = Vector3.one;
+            ProxyScale.Sync(go.transform, ProxyScale.BakeScale(smr, smr.transform.lossyScale, skin));
             mf = go.AddComponent<MeshFilter>(); mf.sharedMesh = display;
             mr = go.AddComponent<MeshRenderer>();
             mr.sharedMaterials = smr.sharedMaterials;
@@ -213,18 +335,31 @@ namespace SoftBodySuite.Field
                 + " field regions=" + solvers.Count
                 + " renderArea=" + renderArea.ToString("0.0000") + " m^2"
                 + " lossyScale=" + smr.transform.lossyScale.ToString("0.###"));
+            // scaled renderers only, so an unscaled avatar logs exactly the lines it always did
+            if (ProxyScale.Scaled(smr.transform.lossyScale))
+            {
+                Debug.Log("[SfxField] bounds '" + smr.name + "' bakeBounds=" + baked.bounds.size.ToString("0.###")
+                    + " smrLocalBounds=" + smr.localBounds.size.ToString("0.###"));
+                ProxyScale.CheckBounds("[SfxField]", smr, baked.bounds, go.transform, skin);
+            }
 
             StartCageBuilds();
         }
 
-        public void Detach()
+        public void Detach() { Detach(false); }
+
+        // keepOriginalHidden: another stage of the suite still draws this mesh, so the skinned
+        // original has to stay hidden (it is only handed back when nothing else is on screen).
+        public void Detach(bool keepOriginalHidden)
         {
             JoinWorker();
-            if (smr != null) smr.forceRenderingOff = false;
-            if (go != null) { go.SetActive(false); Object.Destroy(go); }   // hide now (Destroy is end-of-frame)
+            StopSolveThread();
+            if (smr != null) smr.forceRenderingOff = keepOriginalHidden;
+            DestroyAllViz();
+            if (go != null) { go.SetActive(false); Object.Destroy(go); }   // hide NOW (Destroy is end-of-frame)
             if (baked != null) Object.Destroy(baked);
             if (display != null) Object.Destroy(display);
-            go = null; mf = null; mr = null; baked = null; display = null; smr = null;
+            go = null; mf = null; mr = null; baked = null; display = null; smr = null; streams = null;
             dbgPool.Clear();   // the pool lived under go and went with it
             dotPool.Clear();
             solvers.Clear(); cageToken++;
@@ -232,10 +367,18 @@ namespace SoftBodySuite.Field
             colCfg = null; colTr = null; capCount = 0; capPrevCount = 0;
             heldValid = false;
             sampleIdx = null; boundRadius = 0f; sleepT = 0f; asleepZeroed = false;
+            outV = null; outN = null;   // never hand out another stage's array from a dead proxy
+            nrmIn = null; touch.Reset(); gather.Reset();
+            ckPassPending = false;
         }
 
         public void ResetState()
         {
+            // Called from the plugin's UI, on the main thread (nothing in the plugin starts a
+            // thread of its own). The solve reads the field, the registry and dispWork, so it
+            // is finished first; its pending result is dropped along with the rest.
+            JoinWorker();
+            if (dispWork != null) System.Array.Clear(dispWork, 0, dispWork.Length);
             for (int i = 0; i < solvers.Count; i++)
             {
                 RegionSolver r = solvers[i];
@@ -252,6 +395,15 @@ namespace SoftBodySuite.Field
         {
             avatarRef = avatar; animRef = anim;
             cageToken++;
+            // the new cage is measured at the renderer's size now; the area it is compared
+            // with has to be too if a scaled renderer changed size since attach
+            if (smr != null)
+            {
+                Vector3 ls = ProxyScale.BakeScale(smr, smr.transform.lossyScale, skin);
+                if ((ProxyScale.Scaled(ls) || ProxyScale.Scaled(areaScale))
+                    && (ls.x != areaScale.x || ls.y != areaScale.y || ls.z != areaScale.z))
+                    renderArea = MeasureRenderArea();
+            }
             ResolveRegions();   // builds a fresh solver per region
             ResolveColliderMeshes(avatar);
             StartCageBuilds();
@@ -443,6 +595,7 @@ namespace SoftBodySuite.Field
             float ps = settingsRef != null ? settingsRef.field.remeshPasses : 8f;
             SoftBodySuite.Jello.RemeshCage c = new SoftBodySuite.Jello.RemeshCage();
             c.logTag = "[SfxField]";
+            c.keepPieces = settingsRef == null || settingsRef.field.cagePieces;
             float L = Mathf.Clamp(sz, 0.002f, 0.15f);
             int passes = Mathf.Clamp(Mathf.RoundToInt(ps), 5, 20);
             Vector3[] mvp = display.vertices;
@@ -463,6 +616,9 @@ namespace SoftBodySuite.Field
                 finally { c.buildDone = true; }
             });
             th.IsBackground = true;
+            // a one-off build: below normal, so on a busy CPU it waits for spare time instead of
+            // taking a core from the frame (it only finishes a little later)
+            th.Priority = System.Threading.ThreadPriority.BelowNormal;
             th.Start();
             return true;
         }
@@ -556,7 +712,9 @@ namespace SoftBodySuite.Field
                 + ", cageArea=" + s.cageArea.ToString("0.00000") + " m^2"
                 + ", renderArea=" + renderArea.ToString("0.00000") + " m^2"
                 + ", areaRatio=" + (s.cageArea / Mathf.Max(renderArea, 1e-9f)).ToString("0.0000")
-                + ", built in " + (s.cageSw != null ? s.cageSw.ElapsedMilliseconds : 0) + " ms");
+                + ", built in " + (s.cageSw != null ? s.cageSw.ElapsedMilliseconds : 0) + " ms"
+                + (c.pieceCount > 1 ? ", " + c.pieceCount + " separate pieces" + (c.keepPieces ? " kept apart" : " NOT kept apart") : "")
+                + (c.seamJoins > 0 ? ", " + c.seamJoins + " joined across unwelded seams" : ""));
         }
 
         static float TriArea(Vector3[] v, int[] t)
@@ -613,7 +771,14 @@ namespace SoftBodySuite.Field
         {
             if (smr == null || smr.sharedMesh == null) return 0f;
             Mesh m = smr.sharedMesh;
-            return TriArea(m.vertices, m.triangles);
+            // the cage is world sized; a scaled renderer's bind-pose mesh is not (an unskinned
+            // renderer's cage is in mesh space like its mesh, and BakeScale gives it 1)
+            Vector3 ls = ProxyScale.BakeScale(smr, smr.transform.lossyScale, skin);
+            areaScale = ls;
+            if (!ProxyScale.Scaled(ls)) return TriArea(m.vertices, m.triangles);
+            Vector3[] v = m.vertices;
+            for (int i = 0; i < v.Length; i++) v[i] = Vector3.Scale(v[i], ls);
+            return TriArea(v, m.triangles);
         }
 
         // A channel toggle that the current effect family does not include would
@@ -642,24 +807,90 @@ namespace SoftBodySuite.Field
         // No substeps parameter, deliberately; see the note on RunField below.
         public void Frame(float dt, Vector3 worldDown, bool simEnabled)
         {
+            lapT = FieldDiag.Stamp();
+            long t0 = lapT;
+            int gc0 = t0 != 0L ? System.GC.CollectionCount(0) : 0;
+            msJoin = msUpload = msBounds = 0f;
+            FrameBody(dt, worldDown, simEnabled);
+            if (showCage || vizList.Count > 0) CageVizTick();
+            if (t0 == 0L) return;
+            float ms = FieldDiag.MarkSince("m.frame", t0);
+            if (ms > SlowStageMs && slowStageLogs < 16)
+            {
+                // The rare long frames of the stage: say which step it was and what else was going
+                // on, so a render-thread wait can be told from a collection or a late solve
+                slowStageLogs++;
+                Debug.Log("[SfxField] slow field stage " + ms.ToString("0.0") + " ms: join " + msJoin.ToString("0.0")
+                    + " upload " + msUpload.ToString("0.0") + " bounds " + msBounds.ToString("0.0")
+                    + " | collections during it " + (System.GC.CollectionCount(0) - gc0)
+                    + ", solve still running " + (solveRunning && solver != null && !solver.Finished)
+                    + ", previous frame " + (Time.unscaledDeltaTime * 1000f).ToString("0.0") + " ms");
+            }
+        }
+
+        const float SlowStageMs = 2.5f;
+        static int slowStageLogs;
+        float msJoin, msUpload, msBounds;
+
+        // lap timer for the main-thread rows ("m." in the pass timings); 0 while the timers are off
+        long lapT;
+        float Lap(string name) { return FieldDiag.Lap(ref lapT, name); }
+
+        void FrameBody(float dt, Vector3 worldDown, bool simEnabled)
+        {
             if (!Alive) return;
             passThrough = false;
+            if (++ckTick >= 600)
+            {
+                ckTick = 0;
+                ckPassDue = passChecks < 8;
+                ckDispDue = dispChecks < 8;
+                ckPubDue = pubChecks < 8;
+                ckBoxDue = boxChecks < 8;
+                ckSnapDue = snapChecks < 8;
+                guardDue = true;
+            }
             JoinWorker();   // the cage, the collider and the field are about to be touched
+            msJoin = Lap("m.join");
             DrawColliders();
             DrawOrigins();
             swDbg.Reset(); swDbg.Start();
             PollCageBuilds();
+            RefreshTouch();
 
             // Final stage while it is on screen: assert it every frame. An upstream
             // detach re-shows the original for its own fallback and that must never win.
             smr.forceRenderingOff = true;
+            Lap("m.pre");
 
             // handed to us directly by the stage before this one
             if (upVerts != null && upVerts.Length == bakedVerts.Length)
             {
+                // Nothing to add this frame (stage off, or no region live): publish the arrays
+                // we were handed. SetVertices copies them into the mesh, so staging them in
+                // bakedVerts first was the same bytes copied twice. The identity watch keeps
+                // the old path, so F9 still compares a real copy.
+                bool nrmOk = upNormals != null && upNormals.Length == bakedNormals.Length;
+                if (nrmOk && !FieldDiag.identityWatch)
+                {
+                    string why = null;   // assigned here too: the || may skip AnyLive
+                    if (!simEnabled || !AnyLive(out why))
+                    {
+                        msBake = Mathf.Lerp(msBake, (float)swDbg.Elapsed.TotalMilliseconds, 0.08f);
+                        swDbg.Reset(); swDbg.Start();
+                        if (ckPassDue) PassCheckBegin();
+                        FieldTelemetry(false, !simEnabled ? "stage off" : why);
+                        Publish(false, upVerts, upNormals);
+                        return;
+                    }
+                }
                 System.Array.Copy(upVerts, bakedVerts, bakedVerts.Length);
-                if (upNormals != null && upNormals.Length == bakedNormals.Length)
-                    System.Array.Copy(upNormals, bakedNormals, bakedNormals.Length);
+                // The normals are not staged: the field never writes them, so the solve and
+                // the publish read the handed array itself (a stage after this one reads
+                // OutVerts only). 'field publish' compares what it handed out with a copy.
+                nrmIn = nrmOk ? upNormals : bakedNormals;
+                if (ckPubDue && nrmOk) PubCheckBegin();
+                Lap("m.stage");
                 RunField(dt, worldDown, simEnabled);
                 return;
             }
@@ -677,8 +908,25 @@ namespace SoftBodySuite.Field
             scratch.CopyTo(bakedVerts);
             baked.GetNormals(scratch);
             if (scratch.Count == bakedVerts.Length) scratch.CopyTo(bakedNormals);
+            nrmIn = bakedNormals;
 
             RunField(dt, worldDown, simEnabled);
+        }
+
+        // any region with a cage, a mix above 0 and sources to run? `why` says why not.
+        bool AnyLive(out string why)
+        {
+            bool anyLive = false;
+            why = solvers.Count == 0 ? "no painted region" : "no cage";
+            for (int i = 0; i < solvers.Count; i++)
+            {
+                RegionSolver r = solvers[i];
+                if (r.cage == null) continue;
+                if (r.tuned == null || r.tuned.sfxMix <= 0f) { why = "Field Mix is 0"; continue; }
+                if (r.registry == null || r.registry.Count == 0) { why = "no sources"; continue; }
+                anyLive = true;
+            }
+            return anyLive;
         }
 
         // WHY THERE IS NO SUBSTEP LOOP HERE.
@@ -700,7 +948,9 @@ namespace SoftBodySuite.Field
         {
             msBake = Mathf.Lerp(msBake, (float)swDbg.Elapsed.TotalMilliseconds, 0.08f);
             swDbg.Reset(); swDbg.Start();
-            System.Array.Clear(disp, 0, disp.Length);
+            // disp is NOT cleared here: every path below that reads it overwrites all of it
+            // first (SolveAll clears its target, the held and async paths copy a full field
+            // in), and the others never read it. 'field disp clear' checks that.
 
             if (FieldDiag.identityWatch)
             {
@@ -708,17 +958,8 @@ namespace SoftBodySuite.Field
                 System.Array.Copy(bakedVerts, idInput, bakedVerts.Length);
             }
 
-            // any region with a cage, a mix above 0 and sources to run?
-            bool anyLive = false;
-            string idleWhy = solvers.Count == 0 ? "no painted region" : "no cage";
-            for (int i = 0; i < solvers.Count; i++)
-            {
-                RegionSolver r = solvers[i];
-                if (r.cage == null) continue;
-                if (r.tuned == null || r.tuned.sfxMix <= 0f) { idleWhy = "Field Mix is 0"; continue; }
-                if (r.registry == null || r.registry.Count == 0) { idleWhy = "no sources"; continue; }
-                anyLive = true;
-            }
+            string idleWhy;
+            bool anyLive = AnyLive(out idleWhy);
 
             // ---- pass-through path ----
             // No sim, no mix, no cage or no sources: publish what arrived, untouched.
@@ -728,7 +969,7 @@ namespace SoftBodySuite.Field
             if (!simEnabled || !anyLive)
             {
                 FieldTelemetry(false, !simEnabled ? "stage off" : idleWhy);
-                Publish(false);
+                Publish(false, bakedVerts, nrmIn);
                 return;
             }
 
@@ -756,7 +997,7 @@ namespace SoftBodySuite.Field
                 }
                 heldValid = false;
                 FieldTelemetry(false, "asleep (no motion)");
-                Publish(false);
+                Publish(false, bakedVerts, nrmIn);
                 return;
             }
             asleepZeroed = false;
@@ -773,19 +1014,21 @@ namespace SoftBodySuite.Field
                 // Held frame: reuse the last computed field (fresh skinning still flows
                 // through: only the offset field is one frame old)
                 System.Array.Copy(heldDisp, disp, disp.Length);
+                if (ckDispDue) DispCheck(heldDisp);
                 PublishWithDisp();
                 return;
             }
 
             float pdt = hrAny ? Mathf.Min(dt * 2f, 0.05f) : dt;
 
-            // (1) main-thread capture: the only place a Transform is read.
-            swPass.Reset(); swPass.Start();
+            // (1) MAIN-THREAD CAPTURE: the only place a Transform is read.
+            long tCap = FieldDiag.Stamp();
             UpdateColliderClouds(tr);
             CaptureFrameInputs(tr, pdt);
-            swPass.Stop(); FieldDiag.Mark("capture", (float)swPass.Elapsed.TotalMilliseconds);
+            if (tCap != 0L) FieldDiag.MarkSince("capture", tCap);
 
-            SolveAll(pdt, Time.time, bakedVerts, bakedNormals, disp);
+            SolveAll(pdt, Time.time, bakedVerts, nrmIn, disp);
+            if (ckDispDue) DispCheck(null);
 
             if (heldDisp == null || heldDisp.Length != disp.Length)
             { heldDisp = new Vector3[disp.Length]; heldPrev = new Vector3[disp.Length]; }
@@ -800,9 +1043,9 @@ namespace SoftBodySuite.Field
             else System.Array.Copy(disp, heldDisp, disp.Length);
             heldValid = true;
 
-            System.Diagnostics.Stopwatch swTel = System.Diagnostics.Stopwatch.StartNew();
+            long tTel = FieldDiag.Stamp();
             FieldTelemetry(true, "");
-            FieldDiag.Mark("telemetry", (float)swTel.Elapsed.TotalMilliseconds);
+            if (tTel != 0L) FieldDiag.MarkSince("telemetry", tTel);
             PublishWithDisp();
         }
 
@@ -851,14 +1094,10 @@ namespace SoftBodySuite.Field
             if (!computed) { telSkipped++; telWhy = why; }
             else if (disp != null && sample)
             {
-                float mx = 0f, sum = 0f; int mov = 0;
-                for (int i = 0; i < disp.Length; i++)
-                {
-                    float m = disp[i].magnitude;
-                    sum += m;
-                    if (m > mx) mx = m;
-                    if (m > 0.001f) mov++;
-                }
+                // disp is zero outside the touched verts, and a zero adds nothing to the sum,
+                // the maximum or the mover count, so the sweep visits only those
+                float mx, sum; int mov;
+                touch.Sweep(disp, out mx, out sum, out mov);
                 if (mx > telMax) telMax = mx;
                 telMeanAcc += sum / Mathf.Max(1, disp.Length);
                 telMovers += mov;
@@ -942,13 +1181,78 @@ namespace SoftBodySuite.Field
 
         void PublishWithDisp()
         {
+            ApplyDisp(null);
+            Publish(true, bakedVerts, nrmIn);
+        }
+
+        // The field's share added into bakedVerts, and the box around the result. The async
+        // path does this before it starts the next solve (the solve reads its own copy of the
+        // body), so the loop pool is free for the box scan.
+        // The sparse loops rely on disp (and the worker's dispWork) being zero outside the
+        // touched verts. The early checks only look a few times, so every 600 frames the
+        // whole arrays are walked once (about 0.1 ms); if anything is ever found outside, say
+        // so once and use the whole-array loops for the rest of the session. `src` is the
+        // array disp was just copied from (null on the main-thread path, where disp is written
+        // directly).
+        bool guardDue, guardTripped;
+
+        void DispGuard(Vector3[] src)
+        {
+            if (guardTripped || touch.idx == null) { guardDue = false; return; }
+            // right after a change of cage the arrays may hold the old cage's values outside the
+            // new set until the dense frames are over (see DispTouch): wait for them
+            if (touch.Dense) return;
+            guardDue = false;
+            int bad = touch.FirstOutside(disp);
+            int where = 0;
+            if (bad < 0 && src != null) { bad = touch.FirstOutside(src); where = 1; }
+            if (bad < 0) { Lap("m.guard"); return; }
+            guardTripped = true;
+            touch.Lock();
+            // disp was copied sparsely a moment ago: take the whole array this once
+            if (src != null) System.Array.Copy(src, disp, disp.Length);
+            Debug.LogWarning("[SoftBody] field disp guard: vert " + bad + " outside the projected set holds a displacement ("
+                + (where == 0 ? "published field" : "worker copy") + "). Using the whole-array loops from now on.");
+            Lap("m.guard");
+        }
+
+        void ApplyDisp(Vector3[] src)
+        {
+            if (guardDue) DispGuard(src);
             // overall jiggle strength: the field's contribution, scaled as it is published
             float js = SoftBodySuite.JiggleGlobal.strength;
-            if (js != 1f) for (int i = 0; i < bakedVerts.Length; i++) bakedVerts[i] += disp[i] * js;
+            bool chk = ckPubDue && ckPubFrame == Time.frameCount && pubChecks < 8
+                && nrmIn != null && nrmIn.Length == bakedVerts.Length;
+            if (chk)
+            {
+                int nv = bakedVerts.Length;
+                if (ckPreV == null || ckPreV.Length != nv) { ckPreV = new Vector3[nv]; ckPreN = new Vector3[nv]; }
+                System.Array.Copy(bakedVerts, ckPreV, nv);
+                System.Array.Copy(nrmIn, ckPreN, nv);
+            }
+            // bakedVerts holds the body as handed over; only the verts the field can move get
+            // their share (everything else would add a zero), and the tight box of the result
+            // is taken so the mesh does not need RecalculateBounds (0.3 ms on this body).
+            // Add and scan share one hand-off to the loop pool; the first two frames after a
+            // cage change add over the whole body instead (see DispTouch) and scan after.
+            if (touch.Dense)
+            {
+                touch.Add(bakedVerts, disp, js);
+                Lap("m.add");
+                if (chk) PubCheck(js);
+                box.ScanAll(bakedVerts);
+                Lap("m.box");
+            }
             else
-            for (int i = 0; i < bakedVerts.Length; i++) bakedVerts[i] += disp[i];
-            Publish(true);
+            {
+                box.AddAndScan(bakedVerts, disp, touch.idx, js);
+                Lap("m.add");
+                if (chk) PubCheck(js);
+            }
+            boxFresh = true;
         }
+        readonly PosBox box = new PosBox();
+        bool boxFresh;
 
         // `contributed` is the whole story. False = the array handed in is the array
         // handed out, byte for byte, and RecalculateBounds is skipped too because the
@@ -956,17 +1260,33 @@ namespace SoftBodySuite.Field
         // true right after a frame that handed its input out byte for byte
         public bool passThrough;
 
-        void Publish(bool contributed)
+        // v/nrm: bakedVerts/bakedNormals, or on a pass-through frame the arrays the stage
+        // before handed over (SetVertices copies them, so the mesh gets the same bytes)
+        void Publish(bool contributed, Vector3[] v, Vector3[] nrm)
         {
             passThrough = !contributed;
-            display.SetVertices(bakedVerts);
-            display.SetNormals(bakedNormals);
-            if (contributed) display.RecalculateBounds();
+            if (streams != null) streams.Upload(display, v, nrm);
+            else
+            {
+                display.SetVertices(v);
+                display.SetNormals(nrm);
+            }
+            outV = v; outN = nrm;
+            msUpload = Lap("m.upload");
+            if (contributed && boxFresh && box.valid)
+            {
+                display.bounds = box.Bounds;
+                boundsStale = false;
+                if (ckBoxDue) BoxCheck();
+            }
+            else if (contributed || boundsStale) { display.RecalculateBounds(); boundsStale = false; }
+            boxFresh = false;
+            msBounds = Lap("m.bounds");
             msField = Mathf.Lerp(msField, (float)swDbg.Elapsed.TotalMilliseconds, 0.08f);
             // only meaningful on a pass-through frame: on a contributing frame the delta is the
             // field, and watching it would cry wolf on every dent
             if (!contributed && FieldDiag.identityWatch && idInput != null)
-                FieldDiag.WatchFrame(smr.name, idInput, bakedVerts);
+                FieldDiag.WatchFrame(smr.name, idInput, v);
             if (debugDraw && (dbgLogT += Time.deltaTime) > 2f)
             {
                 dbgLogT = 0f;
@@ -1181,16 +1501,17 @@ namespace SoftBodySuite.Field
         public bool PickVertex(Ray worldRay, out int vert)
         {
             vert = -1;
-            if (go == null || bakedVerts == null) return false;
+            Vector3[] bv = OutVerts;   // what is on screen
+            if (go == null || bv == null) return false;
             Transform t = go.transform;
             Vector3 ro = t.InverseTransformPoint(worldRay.origin);
             Vector3 rd = t.InverseTransformDirection(worldRay.direction).normalized;
             float tol = 0.012f / Mathf.Max(1e-4f, t.lossyScale.x);
             float tol2 = tol * tol;
             int best = -1, bestAny = -1; float bestT = float.MaxValue, bestPerp = float.MaxValue;
-            for (int i = 0; i < bakedVerts.Length; i++)
+            for (int i = 0; i < bv.Length; i++)
             {
-                Vector3 v = bakedVerts[i] - ro;
+                Vector3 v = bv[i] - ro;
                 float tt = Vector3.Dot(v, rd);
                 if (tt < 0f) continue;
                 float perp = (v - rd * tt).sqrMagnitude;
@@ -1205,13 +1526,14 @@ namespace SoftBodySuite.Field
         // index in `pts` of a picked vert within `within` metres of vert v, else -1
         public int NearestPicked(List<int> pts, int v, float within)
         {
-            if (go == null || bakedVerts == null || pts == null || v < 0 || v >= bakedVerts.Length) return -1;
+            Vector3[] bv = OutVerts;
+            if (go == null || bv == null || pts == null || v < 0 || v >= bv.Length) return -1;
             float w = within / Mathf.Max(1e-4f, go.transform.lossyScale.x);
             int best = -1; float bd = w * w;
             for (int k = 0; k < pts.Count; k++)
             {
-                if (pts[k] < 0 || pts[k] >= bakedVerts.Length) continue;
-                float d2 = (bakedVerts[pts[k]] - bakedVerts[v]).sqrMagnitude;
+                if (pts[k] < 0 || pts[k] >= bv.Length) continue;
+                float d2 = (bv[pts[k]] - bv[v]).sqrMagnitude;
                 if (d2 <= bd) { bd = d2; best = k; }
             }
             return best;
@@ -1236,8 +1558,10 @@ namespace SoftBodySuite.Field
             for (int i = 0; i < solvers.Count; i++)
             {
                 RegionSolver r = solvers[i];
+                r.projected = false;
                 if (r.cage == null || r.tuned == null || r.tuned.sfxMix <= 0f || r.registry.Count == 0) continue;
                 SolveOne(r, pdt, now, bk, bn, outDisp);
+                r.projected = true;
             }
         }
 
@@ -1378,49 +1702,151 @@ namespace SoftBodySuite.Field
         // and kick the next solve. It runs while Unity renders and the other plugins
         // update, and its result shows one frame later (Squish's async mode does the
         // same). Any exception turns async off for the session and says why.
-        System.Threading.Tasks.Task solveTask;
         // Unity object names may only be read on the main thread; the solve logs this copy
         string meshNameCached = "?";
         Vector3[] workBaked, workNormals, dispWork;
         bool asyncHaveResult, asyncBroken;
 
+        // The solve runs on one thread of its own that sleeps between frames, not on a Task
+        // from the thread pool: a Task per frame is a closure, a delegate and a Task object
+        // (about 400 bytes) every frame, and the wake-up goes through the pool's queue. The
+        // inputs sit in fields, written before the thread is woken and read after, so nothing
+        // is allocated or captured per frame.
+        sealed class SolveThread
+        {
+            readonly System.Threading.ManualResetEventSlim go = new System.Threading.ManualResetEventSlim(false);
+            readonly System.Threading.ManualResetEventSlim done = new System.Threading.ManualResetEventSlim(true);
+            readonly FieldProxy owner;
+            volatile bool quit;
+            readonly System.Threading.Thread thread;
+            public volatile string err;
+            public float pdt, now;
+            public Vector3[] bk, bn, outDisp;
+
+            public SolveThread(FieldProxy p)
+            {
+                owner = p;
+                thread = new System.Threading.Thread(Run);
+                thread.IsBackground = true;
+                thread.Name = "SoftFleshField solve";
+                thread.Start();
+            }
+
+            public bool Finished { get { return done.IsSet; } }
+
+            // inputs are set by the caller first
+            public void Start()
+            {
+                err = null;
+                done.Reset();
+                go.Set();
+            }
+
+            public void Wait() { done.Wait(); }
+
+            // Wakes the thread so it returns, waits for it to be gone, then lets go of the events:
+            // once it has exited nothing else can be inside a Wait or Set on them. If it does not
+            // exit within a second (it should be parked, so this does not happen) they are left
+            // for the finalizer.
+            public void Stop()
+            {
+                quit = true;
+                go.Set();
+                if (thread.Join(1000)) { go.Dispose(); done.Dispose(); }
+            }
+
+            void Run()
+            {
+                while (true)
+                {
+                    go.Wait();
+                    go.Reset();
+                    if (quit) return;
+                    try { owner.SolveAll(pdt, now, bk, bn, outDisp); }
+                    catch (System.Exception e) { err = e.GetBaseException().ToString(); }
+                    done.Set();
+                }
+            }
+        }
+        SolveThread solver;
+        bool solveRunning;   // kicked, not collected yet
+
         void JoinWorker()
         {
-            if (solveTask == null) return;
-            string err = null;
-            try { solveTask.Wait(); }
-            catch (System.Exception e) { err = e.GetBaseException().ToString(); }
-            if (err == null && solveTask.IsFaulted && solveTask.Exception != null)
-                err = solveTask.Exception.GetBaseException().ToString();
-            solveTask = null;
+            if (!solveRunning) return;
+            solveRunning = false;
+            if (!solver.Finished)
+            {
+                // the frame had to wait for the job: how often and how long is what the
+                // m.join.wait row shows
+                long t0 = FieldDiag.Stamp();
+                solver.Wait();
+                if (t0 != 0L) FieldDiag.MarkSince("m.join.wait", t0);
+            }
+            string err = solver.err;
             if (err != null)
             {
                 asyncBroken = true; asyncHaveResult = false;
+                StopSolveThread();
                 Debug.LogWarning("[SfxField] async solve failed, falling back to the main thread: " + err);
                 return;
             }
             asyncHaveResult = true;
         }
 
+        void StopSolveThread()
+        {
+            if (solver != null) solver.Stop();
+            solver = null; solveRunning = false;
+        }
+
         void KickAsync(Transform tr, float pdt)
         {
             UpdateColliderClouds(tr);
             CaptureFrameInputs(tr, pdt);
+            Lap("m.capture");
             int nv = bakedVerts.Length;
             if (workBaked == null || workBaked.Length != nv)
             {
                 workBaked = new Vector3[nv]; workNormals = new Vector3[nv];
                 dispWork = new Vector3[disp.Length]; asyncHaveResult = false;
             }
-            System.Array.Copy(bakedVerts, workBaked, nv);
-            if (bakedNormals != null && bakedNormals.Length == nv) System.Array.Copy(bakedNormals, workNormals, nv);
+            // The solve reads the body only at the cages' bind verts (RemeshCage.InterpBaked is
+            // its one reader of these two arrays), so those are all that is copied
+            bool nrmCopy = nrmIn != null && nrmIn.Length == nv;
+            if (gather.idx != null)
+            {
+                gather.Copy(bakedVerts, workBaked, nrmCopy ? nrmIn : null, nrmCopy ? workNormals : null);
+                if (ckSnapDue) SnapCheck();
+            }
+            else
+            {
+                System.Array.Copy(bakedVerts, workBaked, nv);
+                if (nrmCopy) System.Array.Copy(nrmIn, workNormals, nv);
+            }
             bool had = asyncHaveResult;
-            if (had) System.Array.Copy(dispWork, disp, disp.Length);
-            float now = Time.time;
-            Vector3[] wb = workBaked, wn = workNormals, wd = dispWork;
-            solveTask = System.Threading.Tasks.Task.Run(delegate { SolveAll(pdt, now, wb, wn, wd); });
-            if (had) { FieldTelemetry(true, ""); PublishWithDisp(); }
-            else Publish(false);
+            if (had)
+            {
+                // dispWork is zero outside the touched verts (SolveAll clears it, Project writes
+                // only there), and so is disp, so those are the only ones that can differ
+                touch.Copy(dispWork, disp);
+                if (ckDispDue) DispCheck(dispWork);   // before the next solve starts writing dispWork
+            }
+            Lap("m.snapshot");
+            if (had)
+            {
+                FieldTelemetry(true, "");   // reads disp as copied above: before the add counts a dense frame off
+                Lap("m.telemetry");
+                ApplyDisp(dispWork);
+            }
+            if (solver == null) solver = new SolveThread(this);
+            solver.pdt = pdt; solver.now = Time.time;
+            solver.bk = workBaked; solver.bn = workNormals; solver.outDisp = dispWork;
+            solveRunning = true;
+            solver.Start();
+            Lap("m.kick");
+            if (had) Publish(true, bakedVerts, nrmIn);
+            else Publish(false, bakedVerts, nrmIn);
         }
 
         // ==================================================================
@@ -1445,11 +1871,12 @@ namespace SoftBodySuite.Field
             }
 
             int cnt = 0;
+            bool handsOut = Handoff.HandsOut;   // another plugin (SoftDent) presses the hands in itself
             for (int c = 0; colCfg != null && c < colCfg.Length; c++)
             {
                 if (!colCfg[c].enabled || !string.IsNullOrEmpty(colCfg[c].mesh)) continue;
                 Transform ct = colTr != null ? colTr[c] : null;
-                if (ct == null) continue;
+                if (ct == null || (handsOut && Handoff.IsHandBone(ct))) continue;
                 capA[cnt] = tr.InverseTransformPoint(ct.position);
                 capR[cnt] = colCfg[c].radius / ps;
                 capB[cnt] = colCfg[c].length > 0f
@@ -1502,8 +1929,16 @@ namespace SoftBodySuite.Field
             float rr = 0f;
             if (si != null && si.Length > 0)
             {
-                for (int i = 0; i < si.Length; i++) lc += bakedVerts[si[i]];
-                lc /= si.Length;
+                // the sum in float locals: the same adds in the same order as `lc += v`, without
+                // a Vector3 copied in and out of each one (Mono does not inline those away)
+                float sx = 0f, sy = 0f, sz = 0f;
+                for (int i = 0; i < si.Length; i++)
+                {
+                    Vector3 p = bakedVerts[si[i]];
+                    sx += p.x; sy += p.y; sz += p.z;
+                }
+                float cn = si.Length;
+                lc = new Vector3(sx / cn, sy / cn, sz / cn);
                 int stride = Mathf.Max(1, si.Length / 128);
                 for (int i = 0; i < si.Length; i += stride)
                 {
@@ -1666,7 +2101,7 @@ namespace SoftBodySuite.Field
                 else
                 {
                     Transform ct = colTr != null ? colTr[c] : null;
-                    if (ct == null) continue;
+                    if (ct == null || (Handoff.HandsOut && Handoff.IsHandBone(ct))) continue;
                     Vector3 cp0 = tr.InverseTransformPoint(ct.position);
                     float rad = colCfg[c].radius / ps;
                     Vector3 cp = cp0;
@@ -1772,8 +2207,231 @@ namespace SoftBodySuite.Field
             maxDelta = 0f;
             if (!Alive || idInput == null) return false;
             uint ck;
-            FieldDiag.VerifyIdentity(idInput, bakedVerts, out maxDelta, out ck);
+            FieldDiag.VerifyIdentity(idInput, OutVerts, out maxDelta, out ck);
             return maxDelta == 0f;
+        }
+
+        // ==================================================================
+        // self-checks for the skipped work
+        // ==================================================================
+        // Every 600 frames (the first 8 times each per session) the old work runs on copies
+        // and the result is compared value by value (float ==, NaN equal to NaN):
+        //   'field pass-through': the handed arrays are published as they are. The old
+        //     staging copy is made into ckV/ckN, and once the clothes have read the body
+        //     (PassCheckEnd, called by the plugin) what was handed out must still match it.
+        //   'field disp clear': disp is not zeroed at the top of RunField any more. The
+        //     path's own write into disp is repeated over a zeroed copy (the old start).
+        static int passChecks, dispChecks, pubChecks;
+        int ckTick, ckPassFrame;
+        bool ckPassDue, ckDispDue, ckPassPending, ckPubDue;
+        Vector3[] ckV, ckN, ckD, ckPreV, ckPreN;
+
+        void PassCheckBegin()
+        {
+            ckPassDue = false;
+            int nv = upVerts.Length;
+            if (ckV == null || ckV.Length != nv) { ckV = new Vector3[nv]; ckN = new Vector3[nv]; }
+            // the copies the old path staged into bakedVerts/bakedNormals
+            System.Array.Copy(upVerts, ckV, nv);
+            System.Array.Copy(upNormals, ckN, nv);
+            ckPassPending = true;
+            ckPassFrame = Time.frameCount;
+        }
+
+        // After the clothes pass: the old OutVerts/OutNormals (the staged copies) against
+        // what this frame actually handed out.
+        public void PassCheckEnd()
+        {
+            if (!ckPassPending) return;
+            ckPassPending = false;
+            if (ckPassFrame != Time.frameCount) return;   // the frame was cut short
+            if (passChecks >= 8) { ckV = null; ckN = null; return; }   // another mesh took the last one
+            Vector3[] ov = OutVerts, on = OutNormals;
+            if (ov == null || on == null || ov.Length != ckV.Length || on.Length != ckN.Length) return;
+            passChecks++;
+            float largest = 0f;
+            int bad = 0;
+            for (int i = 0; i < ckV.Length; i++)
+            {
+                bool d = CkDiff(ckV[i].x, ov[i].x, ref largest) | CkDiff(ckV[i].y, ov[i].y, ref largest) | CkDiff(ckV[i].z, ov[i].z, ref largest)
+                       | CkDiff(ckN[i].x, on[i].x, ref largest) | CkDiff(ckN[i].y, on[i].y, ref largest) | CkDiff(ckN[i].z, on[i].z, ref largest);
+                if (d) bad++;
+            }
+            SoftBodySuite.Field.FieldDiag.Check("[SoftBody] pass2 check 'field pass-through': " + bad + " of " + ckV.Length
+                + " differ (largest " + largest.ToString("G6", System.Globalization.CultureInfo.InvariantCulture) + " m)");
+            if (passChecks >= 8) { ckV = null; ckN = null; }   // no more checks: drop the copies
+        }
+
+        // The removed clear, on a copy: zero, then the write the frame's path made into
+        // disp (src copied in, or with src null SolveAll's own clear plus every projected
+        // region's share), compared with disp as this frame left it.
+        void DispCheck(Vector3[] src)
+        {
+            ckDispDue = false;
+            if (dispChecks >= 8) { ckD = null; return; }   // another mesh took the last one
+            int nd = disp.Length;
+            if (ckD == null || ckD.Length != nd) ckD = new Vector3[nd];
+            DispStartRef(ckD);
+            if (src != null) System.Array.Copy(src, ckD, nd);
+            else
+            {
+                System.Array.Clear(ckD, 0, nd);
+                for (int i = 0; i < solvers.Count; i++)
+                    if (solvers[i].projected && solvers[i].cage != null) solvers[i].cage.Project(ckD);
+            }
+            dispChecks++;
+            float largest = 0f;
+            int bad = 0;
+            for (int i = 0; i < nd; i++)
+            {
+                bool d = CkDiff(ckD[i].x, disp[i].x, ref largest) | CkDiff(ckD[i].y, disp[i].y, ref largest) | CkDiff(ckD[i].z, disp[i].z, ref largest);
+                if (d) bad++;
+            }
+            SoftBodySuite.Field.FieldDiag.Check("[SoftBody] pass2 check 'field disp clear': " + bad + " of " + nd
+                + " differ (largest " + largest.ToString("G6", System.Globalization.CultureInfo.InvariantCulture) + " m)");
+            if (dispChecks >= 8) ckD = null;
+        }
+
+        // ---- the verts the field can move ----
+
+        // every region's projection targets, handed to DispTouch (it rebuilds only on a change)
+        void RefreshTouch()
+        {
+            int n = solvers.Count;
+            if (touchSrc.Length < n) touchSrc = new int[n][];
+            for (int i = 0; i < n; i++)
+                touchSrc[i] = solvers[i].cage != null ? solvers[i].cage.ProjVerts : null;
+            touch.Refresh(touchSrc, n, bakedVerts.Length);
+            if (bindSrc.Length < n) bindSrc = new int[n][];
+            for (int i = 0; i < n; i++)
+                bindSrc[i] = solvers[i].cage != null ? solvers[i].cage.BindVerts : null;
+            gather.Refresh(bindSrc, n, bakedVerts.Length);
+        }
+
+        // 'field publish': the body as it was handed over plus disp over ALL of it (the add as
+        // it always was), against what the sparse add left in bakedVerts. The copy of the
+        // handed-over body is taken just before the add.
+        // Only marks the frame: the copies are made in ApplyDisp, so a frame that never gets
+        // there (asleep, idle) costs nothing while the check waits for one that does.
+        void PubCheckBegin()
+        {
+            ckPubDue = true;
+            ckPubFrame = Time.frameCount;
+        }
+        int ckPubFrame;
+
+        void PubCheck(float js)
+        {
+            ckPubDue = false;
+            if (pubChecks >= 8) { ckPreV = null; ckPreN = null; return; }   // another mesh took the last one
+            if (ckPubFrame != Time.frameCount) return;
+            pubChecks++;
+            int nv = bakedVerts.Length;
+            float largest = 0f;
+            int bad = 0;
+            for (int i = 0; i < nv; i++)
+            {
+                Vector3 want = js != 1f ? ckPreV[i] + disp[i] * js : ckPreV[i] + disp[i];
+                Vector3 got = bakedVerts[i], wn = ckPreN[i], gn = nrmIn[i];
+                bool d = CkDiff(want.x, got.x, ref largest) | CkDiff(want.y, got.y, ref largest) | CkDiff(want.z, got.z, ref largest)
+                       | CkDiff(wn.x, gn.x, ref largest) | CkDiff(wn.y, gn.y, ref largest) | CkDiff(wn.z, gn.z, ref largest);
+                if (d) bad++;
+            }
+            SoftBodySuite.Field.FieldDiag.Check("[SoftBody] pass2 check 'field publish': " + bad + " of " + nv
+                + " differ (largest " + largest.ToString("G6", System.Globalization.CultureInfo.InvariantCulture) + " m)");
+            if (pubChecks >= 8) { ckPreV = null; ckPreN = null; }
+        }
+
+        // 'field snapshot': the worker's copy of the body is filled only at the bind verts. Here
+        // a private copy that starts as all NaN gets the same gather, and every cage is
+        // interpolated from it and from the whole body (RemeshCage.InterpBakedRef, the plain
+        // loop): a vert read from outside the gathered set would come out NaN and differ.
+        static int snapChecks;
+        bool ckSnapDue;
+        Vector3[] ckWb, ckWn;
+
+        void SnapCheck()
+        {
+            ckSnapDue = false;
+            if (snapChecks >= 8) return;   // another mesh took the last one
+            snapChecks++;
+            int nv = bakedVerts.Length;
+            if (ckWb == null || ckWb.Length != nv) { ckWb = new Vector3[nv]; ckWn = new Vector3[nv]; }
+            Vector3 nan = new Vector3(float.NaN, float.NaN, float.NaN);
+            for (int i = 0; i < nv; i++) { ckWb[i] = nan; ckWn[i] = nan; }
+            gather.Copy(bakedVerts, ckWb, nrmIn, ckWn);
+            float largest = 0f;
+            int bad = 0, all = 0;
+            for (int si = 0; si < solvers.Count; si++)
+            {
+                SoftBodySuite.Jello.RemeshCage c = solvers[si].cage;
+                if (c == null || c.simBaked == null) continue;
+                int n = c.simBaked.Length;
+                Vector3[] a = new Vector3[n], b = new Vector3[n], a2 = new Vector3[n], b2 = new Vector3[n];
+                c.InterpBakedRef(bakedVerts, nrmIn, a, b);
+                c.InterpBakedRef(ckWb, ckWn, a2, b2);
+                for (int i = 0; i < n; i++)
+                {
+                    bool d = CkDiff(a[i].x, a2[i].x, ref largest) | CkDiff(a[i].y, a2[i].y, ref largest) | CkDiff(a[i].z, a2[i].z, ref largest)
+                           | CkDiff(b[i].x, b2[i].x, ref largest) | CkDiff(b[i].y, b2[i].y, ref largest) | CkDiff(b[i].z, b2[i].z, ref largest);
+                    if (d) bad++;
+                }
+                all += n;
+            }
+            SoftBodySuite.Field.FieldDiag.Check("[SoftBody] pass2 check 'field snapshot': " + bad + " of " + all
+                + " differ (largest " + largest.ToString("G6", System.Globalization.CultureInfo.InvariantCulture) + " m)");
+            if (snapChecks >= 8) { ckWb = null; ckWn = null; }
+        }
+
+        // 'field bounds': the box set on the mesh against every published vert (all inside)
+        // and against what Mesh.RecalculateBounds gives for the same mesh (centre and extents
+        // within 1e-5 m). The mesh keeps the box it was given.
+        static int boxChecks;
+        bool ckBoxDue;
+
+        void BoxCheck()
+        {
+            ckBoxDue = false;
+            if (boxChecks >= 8) return;   // another mesh took the last one
+            boxChecks++;
+            Bounds mine = display.bounds;
+            Vector3 lo = mine.min, hi = mine.max;
+            const float tol = 1e-5f;
+            float largest = 0f;
+            int bad = 0;
+            Vector3[] v = bakedVerts;
+            for (int i = 0; i < v.Length; i++)
+            {
+                Vector3 p = v[i];
+                float o = Mathf.Max(Mathf.Max(lo.x - p.x, p.x - hi.x), Mathf.Max(Mathf.Max(lo.y - p.y, p.y - hi.y), Mathf.Max(lo.z - p.z, p.z - hi.z)));
+                if (o > tol) { bad++; if (o > largest) largest = o; }
+            }
+            display.RecalculateBounds();
+            Bounds unity = display.bounds;
+            display.bounds = mine;
+            Vector3 dc = mine.center - unity.center, de = mine.extents - unity.extents;
+            float[] d = { dc.x, dc.y, dc.z, de.x, de.y, de.z };
+            for (int k = 0; k < 6; k++)
+            {
+                float a = Mathf.Abs(d[k]);
+                if (a > tol) { bad++; if (a > largest) largest = a; }
+            }
+            SoftBodySuite.Field.FieldDiag.Check("[SoftBody] pass2 check 'field bounds': " + bad + " of " + (v.Length + 6)
+                + " differ (largest " + largest.ToString("G6", System.Globalization.CultureInfo.InvariantCulture) + " m)");
+        }
+
+        // what RunField used to do to disp before anything else
+        static void DispStartRef(Vector3[] d)
+        {
+            System.Array.Clear(d, 0, d.Length);
+        }
+
+        static bool CkDiff(float a, float b, ref float largest)
+        {
+            if (a == b || (float.IsNaN(a) && float.IsNaN(b))) return false;
+            float d = Mathf.Abs(a - b);
+            if (d > largest || float.IsNaN(d)) largest = d;
+            return true;
         }
     }
 }

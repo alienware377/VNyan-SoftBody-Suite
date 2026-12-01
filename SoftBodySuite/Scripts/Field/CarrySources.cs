@@ -77,13 +77,25 @@ namespace SoftBodySuite.Field
             const string sec = "Field - Push-out Ring";
             schema.AddSection(sec);
             schema.AddToggle(sec, "fx_ring_on", "Push-out Ring", false, GetOn, SetOn);
-            schema.Tooltip("fx_ring_on", "Flesh pressed in by a collider comes back up as a soft bulge ring around the dent.");
+            schema.Tooltip("fx_ring_on",
+                "On: flesh pressed in by a collider rises again as a soft ring around the dent, like the rim "
+                + "round a finger pressed into a thigh. Off: no ring. Needs Amount above 0 and a dent "
+                + "(Intensity above 0 in Field \u00b7 Contact). The ring is only smoothed while Ripple or Fat "
+                + "Jiggle is on, using their Smoothing.");
             schema.AddSlider(sec, "fx_ringamt", "Amount", 0f, 2f, 0.6f, GetAmt, SetAmt);
-            schema.Tooltip("fx_ringamt", "How much of the pressed-in volume reappears in the ring. 1 = all of it.");
+            schema.Tooltip("fx_ringamt",
+                "How much of the pressed-in volume comes back up in the ring. 1 = all of it. Higher: a taller "
+                + "rim. Lower: a lower rim. 0 = no ring. A rim is never taller than 5 cm. Too high: a sharp "
+                + "wall around the dent.");
             schema.AddSlider(sec, "fx_ringdist", "Distance", 0f, 1f, 0.12f, GetDist, SetDist);
-            schema.Tooltip("fx_ringdist", "How far out from the dent's edge the ring peaks, as a fraction of the painted region's size.");
+            schema.Tooltip("fx_ringdist",
+                "How far from the dent's edge the ring peaks, as a fraction of the painted region's radius. "
+                + "Higher: the ring sits further out. 0 = right at the edge of the dent.");
             schema.AddSlider(sec, "fx_ringwidth", "Width", 0.02f, 1f, 0.12f, GetWidth, SetWidth);
-            schema.Tooltip("fx_ringwidth", "How wide the ring spreads. Narrow = a tight rim, wide = a broad swell.");
+            schema.Tooltip("fx_ringwidth",
+                "How wide the ring is, as a fraction of the painted region's radius. Small: a narrow, tight "
+                + "rim. Large: a broad, gentle swell. The same volume is spread over the width, so a wider ring "
+                + "is also lower.");
         }
 
         static float GetOn(SoftBodySuite.FieldRegion r) { return r.ringEnable; }
@@ -236,17 +248,31 @@ namespace SoftBodySuite.Field
             const string sec = "Field - Lift";
             schema.AddSection(sec);
             schema.AddToggle(sec, "fx_lift_on", "Lift", false, GetOn, SetOn);
-            schema.Tooltip("fx_lift_on", "A push on part of the flesh (a hand under a breast) moves the whole mass, not just the touched spot.");
+            schema.Tooltip("fx_lift_on",
+                "On: when a hand or arm pushes part of the flesh, the whole mass moves with it, like lifting "
+                + "a breast from underneath. Off: only the touched spot moves. Needs Amount above 0. Only hand, "
+                + "finger and arm colliders count. It is only smoothed while Ripple or Fat Jiggle is on.");
             schema.AddSlider(sec, "fx_liftamt", "Amount", 0f, 4f, 1f, GetAmt, SetAmt);
-            schema.Tooltip("fx_liftamt", "How much of the push the rest of the flesh follows. 1 = the same distance as the touched spot.");
+            schema.Tooltip("fx_liftamt",
+                "How far the rest of the flesh follows the push. 1 = about as far as the hand pushes in. "
+                + "Higher: it travels further. 0 = nothing follows. It never moves further than the painted "
+                + "region is big.");
             schema.AddSlider(sec, "fx_liftsoft", "Softness", 0f, 1f, 0.4f, GetSoft, SetSoft);
             schema.AddSlider(sec, "fx_liftup", "Follow up/down", 0f, 1f, 1f, GetUp, SetUp);
-            schema.Tooltip("fx_liftup", "How much of the push the flesh follows up and down.");
+            schema.Tooltip("fx_liftup",
+                "How much of the push is followed up and down (up is straight up in the world). 1 = all of "
+                + "it. 0 = the flesh ignores pushes that go up or down.");
             schema.AddSlider(sec, "fx_liftfwd", "Follow forward/back", 0f, 1f, 0.2f, GetFwd, SetFwd);
-            schema.Tooltip("fx_liftfwd", "How much of the push the flesh follows forward and back. Low stops arms shoving the whole breast out in front.");
+            schema.Tooltip("fx_liftfwd",
+                "How much of the push is followed forward and back, the way the avatar faces. Low values stop "
+                + "arms from shoving the whole breast out in front. 0 = ignored.");
             schema.AddSlider(sec, "fx_liftside", "Follow sideways", 0f, 1f, 0.5f, GetSide, SetSide);
-            schema.Tooltip("fx_liftside", "How much of the push the flesh follows left and right.");
-            schema.Tooltip("fx_liftsoft", "0 = the whole ball lifts as one firm piece. Higher = the sides lag and droop around the lifted centre.");
+            schema.Tooltip("fx_liftside",
+                "How much of the push is followed left and right. 1 = all of it. 0 = the flesh ignores "
+                + "sideways pushes.");
+            schema.Tooltip("fx_liftsoft",
+                "0 = the whole ball lifts as one firm piece. Higher: the sides lag and droop around the "
+                + "lifted centre. 1 = only the flesh near the touch follows.");
         }
 
         static float GetOn(SoftBodySuite.FieldRegion r) { return r.liftEnable; }

@@ -274,7 +274,7 @@ if ($Elevated -and $here -like (Join-Path $env:ProgramData "SoftBodySuiteInstall
 
 Write-Host ""
 Write-Host "Done!" -ForegroundColor Cyan
-Write-Host "Start VNyan, open Soft Body Suite from the plugins menu and tick On at the top."
+Write-Host "Start VNyan, open Soft Body Suite from the plugins menu and switch On at the top."
 Write-Host "Your classic Soft Body Suite settings are brought over automatically the first time"
 Write-Host "(they are only read, never changed, so the classic suite still works if you go back)."
 Write-Host "Docs: https://github.com/alienware377/VNyan-SoftBody-Suite"

@@ -96,11 +96,6 @@ namespace SoftBodySuite
                 j.seamLevel = Num(js, "seamLevel", j.seamLevel);
                 j.seamRange = Num(js, "seamRange", j.seamRange);
                 j.seamMaxStretch = Num(js, "seamMaxStretch", j.seamMaxStretch);
-                j.boostStrength = Num(js, "boostStrength", j.boostStrength);
-                j.boostSpread = Num(js, "boostSpread", j.boostSpread);
-                j.boostMax = Num(js, "boostMax", j.boostMax);
-                j.slapSens = Num(js, "slapSens", j.slapSens);
-                j.slapPower = Num(js, "slapPower", j.slapPower);
             }
 
             // ----- clothes: the cage half from Jello, the guard half from Squish -----

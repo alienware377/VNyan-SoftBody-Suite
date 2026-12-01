@@ -49,8 +49,11 @@ namespace SoftBodySuite.Field
             s.AddSlider("Field \u00b7 Master", "fx_mix", "Field Mix", 0f, 1f, 0f,
                         delegate (SoftBodySuite.FieldRegion r) { return r.sfxMix; },
                         delegate (SoftBodySuite.FieldRegion r, float v) { r.sfxMix = v; });
-            s.Tooltip("fx_mix", "0 = this stage adds nothing (the other stages' look only). 1 = the full "
-                                + "field effect. Drag it on a live avatar to compare the two.");
+            s.Tooltip("fx_mix",
+                "How much of the Field effect shows on the selected painted region. Higher: more of the Field "
+                + "look, 1 = all of it. Lower: less. 0 = Field does nothing here, so every other Field slider "
+                + "shows nothing until this is above 0. The light on the Field \u00b7 Master heading must "
+                + "be ticked too. Presets leave it alone.");
             new ContactSource().Describe(s);
             new InflateSource().Describe(s);
             new OrganicSource().Describe(s);
@@ -120,40 +123,40 @@ namespace SoftBodySuite.Field
             map = new Dictionary<string, Entry>();
 
             Add("Soft Flesh", "Squish",
-                "Soft flesh (glutes, thighs): rounded footprint, natural volume and lateral flow",
+                "Everyday soft flesh like thighs or glutes: a rounded dent, a gentle bulge around it and a little sideways slide. Squish look. Replaces this region's Field settings; Field Mix stays.",
                 SoftFlesh);
             Add("Memory Foam", "Squish",
-                "Foam: wide halo, recovers without bulging",
+                "Foam: a wide, soft dent that forms back without bulging much around it. Squish look. Replaces this region's Field settings; Field Mix stays.",
                 MemoryFoam);
             Add("Elastic Rubber", "Squish",
-                "Rubber: sharply defined footprint and pronounced bulge",
+                "Rubber: a sharp, clearly outlined dent with a strong bulge around it. Squish look. Replaces this region's Field settings; Field Mix stays.",
                 ElasticRubber);
             Add("Glute Jiggle", "Fat Jiggle",
-                "Glute fat: large lobes, pronounced lateral slosh",
+                "Glute fat: big lumps that slosh sideways and keep wobbling after a hit or jolt. Fat Jiggle look. Replaces this region's Field settings; Field Mix stays.",
                 GluteJiggle);
             Add("Heavy Fat", "Fat Jiggle",
-                "Heavy fat: large slow masses with a deep bounce",
+                "Heavy fat: large, slow masses with a deep wobble that takes longer to settle. Fat Jiggle look. Replaces this region's Field settings; Field Mix stays.",
                 HeavyFat);
             Add("Squishy Jelly", "Ripple",
-                "Jelly: dense fast waves while contact lasts",
+                "Jelly: dense, fast ripples that keep running while something touches it. Ripple look. Replaces this region's Field settings; Field Mix stays.",
                 SquishyJelly);
             Add("Water Surface", "Ripple",
-                "Water: wide slow waves that travel far",
+                "Water: wide, slow waves that travel far across the flesh. Ripple look. Replaces this region's Field settings; Field Mix stays.",
                 WaterSurface);
             Add("Soft Balloon", "Squish & Inflate",
-                "Balloon: denting it visibly inflates the rest",
+                "Balloon: pressing one spot visibly puffs up the rest of the flesh. Squish and Inflate look. Replaces this region's Field settings; Field Mix stays.",
                 SoftBalloon);
             Add("Bouncy Rubber", "Squish & Inflate",
-                "Dense rubber: firm dent with subtle inflation",
+                "Dense rubber: a firm dent with only a slight swell elsewhere. Squish and Inflate look. Replaces this region's Field settings; Field Mix stays.",
                 BouncyRubber);
             Add("Tight Grip", "Penetration",
-                "Tight channel: firm clinging grip with a marked pulse",
+                "A tight channel: the flesh around an object pushed in clings firmly, with a clear pulsing squeeze while she moves. Penetration look. Replaces this region's Field settings; Field Mix stays.",
                 TightGrip);
             Add("Wet & Loose", "Penetration",
-                "Soft wet channel: gentle grip, high sheen and jiggle",
+                "A looser, softer channel: gentle grip with extra jiggle. The wet sheen in its name has no visible effect yet. Penetration look. Replaces this region's Field settings; Field Mix stays.",
                 WetAndLoose);
             Add("Cartoon Flesh", "Organic",
-                "Animated character flesh: very soft contact, pronounced squash & stretch with preserved volume and wobble after impact",
+                "Cartoon flesh: very soft contact and a clear squash and stretch when she moves, with a small wobble after a hit. Squish Organic look. Replaces this region's Field settings; Field Mix stays.",
                 CartoonFlesh);
         }
 

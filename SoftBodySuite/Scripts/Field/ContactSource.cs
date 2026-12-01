@@ -288,47 +288,72 @@ namespace SoftBodySuite.Field
             schema.AddSection(S);
 
             schema.AddSlider(S, "fx_intensity", "Intensity", 0f, 2f, 2.0f, GetIntensity, SetIntensity);
-            schema.Tooltip("fx_intensity", "How much of the contact each node yields to. "
-                + "Multiplied by the paint weight and clamped, so 1 is already full yield on fully painted flesh.");
+            schema.Tooltip("fx_intensity",
+                "How far painted flesh gives way when a collider presses it. Higher: deeper dent. Lower: "
+                + "flesh barely gives. 0 = no dent at all. Fully painted flesh already gives all the way at 1, "
+                + "so above 1 only helps lightly painted spots. The Ripple and Fat Jiggle presets ignore it and "
+                + "use Dent Depth. Works together with: Dent Depth (Field \u00b7 Ripple): it scales the dent again.");
 
             schema.AddSlider(S, "fx_shapesm", "Shape Smoothing", 0f, 15f, 15f, GetShapeSm, SetShapeSm);
-            schema.Tooltip("fx_shapesm", "Diffuses the dent BEFORE it is applied: high = rounded, "
-                + "soft footprint; low = the collider's own silhouette. One of the three sliders "
-                + "that separate Soft Flesh (8) from Memory Foam (10) and Elastic Rubber (4).");
+            schema.Tooltip("fx_shapesm",
+                "How round and soft the dent looks. Higher: a wide, rounded dent that hides the collider's "
+                + "outline. Lower: the dent follows the collider's exact shape. 0 = no rounding. Costs a little "
+                + "fps at high values. Squish Organic ignores it and uses Collision Softness (Field \u00b7 Organic) "
+                + "instead.");
 
             schema.AddSlider(S, "fx_spread", "Spread", 0f, 25f, 1f, GetSpread, SetSpread);
-            schema.Tooltip("fx_spread", "Width of the halo around the contact: how far the "
-                + "displaced material is felt. Foam 12, Soft Flesh 10, Rubber 6.");
+            schema.Tooltip("fx_spread",
+                "How far the zone around the dent reaches. Higher: a wider zone gets the bulge ring, the "
+                + "sideways slide and the smoothing. Lower: only a thin zone next to the dent. 0 = no bulge "
+                + "ring and no sideways slide. Costs a little fps at high values. Works together with: Volume "
+                + "Preservation and Lateral Flow, which only show inside this zone.");
 
             schema.AddSlider(S, "fx_volpres", "Volume Preservation", 0f, 2f, 0.21f, GetVolPres, SetVolPres);
-            schema.Tooltip("fx_volpres", "How much of the squashed material piles up around the "
-                + "dent instead of vanishing. Rubber 1.4 bulges hard, Foam 0.4 barely at all.");
+            schema.Tooltip("fx_volpres",
+                "How much of the pressed-in flesh heaps up again in a rim around the dent. Higher: a taller "
+                + "rim (1.4 bulges hard). Lower: the pressed flesh just vanishes under the collider. 0 = no "
+                + "rim. Too high: a puffy, lumpy rim. Needs Spread above 0 for the rim to show.");
 
             schema.AddSlider(S, "fx_latflow", "Lateral Flow", 0f, 1f, 0.291667f, GetLatFlow, SetLatFlow);
-            schema.Tooltip("fx_latflow", "Sideways slide of the ring away from the contact centre. "
-                + "Applied by the shared post pass, not here.");
+            schema.Tooltip("fx_latflow",
+                "How much the flesh around the dent slides sideways, away from the pressed spot. Higher: "
+                + "flesh visibly smears outward. Lower: it stays put. 0 = no sliding. Only inside the zone set "
+                + "by Spread. Squish Organic uses a fixed value and ignores this slider; Ripple, Fat Jiggle and "
+                + "Penetration looks have no sliding.");
 
             schema.AddSlider(S, "fx_hardness", "Contact Hardness", 0f, 1f, 0.518519f, GetHardness, SetHardness);
-            schema.Tooltip("fx_hardness", "Second cleanup pass: 1 pushes everything fully out of "
-                + "the collider, below 1 allows the slight overlap real flesh has.");
+            schema.Tooltip("fx_hardness",
+                "How firmly skin is held out of the collider after the dent is shaped. Higher: skin sits "
+                + "right on the surface. Lower: softer contact with a slight overlap. 0 = that cleanup step is "
+                + "skipped. A last safety step still keeps painted flesh out of the collider, so the change is "
+                + "subtle. Squish Organic sets it from Collision Softness instead.");
 
             schema.AddSlider(S, "fx_corrsm", "Corrective Smooth", 0f, 10f, 4f, GetCorrSm, SetCorrSm);
-            schema.Tooltip("fx_corrsm", "Final smoothing of the contact deformation, gated to the "
-                + "halo so it never touches ripple or jiggle crests.");
+            schema.Tooltip("fx_corrsm",
+                "Smooths the zone around the dent to remove crinkles and sharp creases. Higher: smoother and "
+                + "rounder, but fine detail blurs. 0 = off. It only touches the zone around the contact (see "
+                + "Spread), never the ripple or jiggle waves. Costs a little fps at high values.");
 
             schema.AddSlider(S, "fx_coloffset", "Collision Offset", 0f, 0.05f, 0f, GetColOffset, SetColOffset);
-            schema.Tooltip("fx_coloffset", "Skin thickness held above the collider. Ramped by real "
-                + "penetration, so a graze does not stick.");
+            schema.Tooltip("fx_coloffset",
+                "Thickness of skin kept between the flesh and the collider, in metres. 0.005 = 5 mm. Higher: "
+                + "flesh sits further off the collider, like padded skin. 0 = flesh touches it, although a "
+                + "final step always keeps at least 1.5 mm. A light graze gets less than this, so flesh does "
+                + "not stick. Too high: a visible gap.");
 
             schema.AddSlider(S, "fx_splay", "Splay", 0f, 1f, 0f, GetSplay, SetSplay);
-            schema.Tooltip("fx_splay", "0 = flesh flattens straight back under the pressing collider. "
-                + "Higher = flesh near the collider's sides slides round it and bulges up beside it "
-                + "instead. With round colliders (arms, fingers) the sideways way out is round the "
-                + "curve, so that is the escape this uses.");
+            schema.Tooltip("fx_splay",
+                "Where pressed flesh goes. 0 = it is pushed straight back and flattens under the collider. "
+                + "Higher: flesh near the sides slides round the collider and bulges up beside it. Mostly "
+                + "visible with round colliders such as arms and fingers. It only slides sideways within about "
+                + "5 cm of an edge.");
 
             schema.AddToggle(S, "fx_selfcol", "Self Collision", false, GetSelfCol, SetSelfCol);
-            schema.Tooltip("fx_selfcol", "Also resolve flesh against the deformed cage itself "
-                + "(breast against chest). Costs a ray per node against the self hull.");
+            schema.Tooltip("fx_selfcol",
+                "On: flesh of this region that gets pressed against other flesh of the same region, like two "
+                + "breasts squeezed together, is pushed apart so they do not poke through each other. Off: they "
+                + "can overlap. Costs fps, more on bigger regions. Only runs while a contact is running "
+                + "(colliders set up, Intensity above 0).");
         }
 
         // C# 5: no expression-bodied members, so the schema accessors are named methods.

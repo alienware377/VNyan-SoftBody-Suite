@@ -1,14 +1,14 @@
 # Usage Guide
 
-Most controls have a **`?` chip**: click it for an in-app explanation. This guide covers
+Every control and heading has a **`?` chip**: click it for an explanation in plain words. This guide covers
 the workflow and what the main sections do.
 
 ## The window
 
-Open **Soft Body Suite** from VNyan's plugins menu. The **On** tick at the top is the master
+Open **Soft Body Suite** from VNyan's plugins menu. The **On** light at the top is the master
 switch: off fully detaches the plugin from the avatar, so the original mesh shows again.
 Below it is one long list of sections, all closed at first. **Click a section title to open
-or close it** (`[+]` = closed, `[-]` = open):
+or close it** (`[+]` = closed, `[-]` = open). Sub-sections inside fold the same way:
 
 | Section | What's in it |
 |---|---|
@@ -16,19 +16,21 @@ or close it** (`[+]` = closed, `[-]` = open):
 | Mesh & Region | Which mesh to simulate, its regions, region presets, copying settings between regions |
 | Weight painting | Brush, bone-group picking, normalizing, copying regions to other meshes |
 | Colliders | What can press into the body (hands, arms, props) |
-| **Wobble** ☐ | Stylized motion stage |
-| **Jell-o** ☐ | Soft-body cage stage |
-| **Squish** ☐ | Collision stage |
-| **Clothes** ☐ | Clothes fitting, skin guard and tuck, done once at the end |
+| **Wobble** | Stylized motion stage |
+| **Jell-o** | Soft-body cage stage |
+| **Squish** | Collision stage |
+| **Field · Master** | The Field stage: **Field Mix**, with every other Field section folded inside it |
+| **Clothes** | Clothes fitting, skin guard, tuck and the garment list, done once at the end |
 | Performance and native bones | Substeps, frame-rate savers, spring bones |
 | Presets | Save / load / auto-load everything |
-| **Field · Master** | The Field stage: **Field Mix**, with every other Field section folded inside it |
 
-Every stage section has a **tick in its title** that turns that stage on or off. For the
+Every switch is a **green light**, and each stage section has one **in its title** that turns
+that stage on or off. For the
 Field stage it is the **Field · Master** header; how much each region gets is then set with
 **Field Mix** (see section 8).
 The line under the window title tells you what just happened. The footer has **Reload**
-(re-read from disk), **Save** and **Close** (the plugin keeps running).
+(re-read from disk) and **Save**. The **X** in the top-right corner hides the window (the
+plugin keeps running).
 
 ## The chain
 
@@ -69,7 +71,7 @@ Handy for calming everything down for one stream without retuning a single regio
 3. A region is painted **once**, but each stage keeps **its own values** for it, so the
    Wobble, Jell-o, Squish and Field sliders always edit the region picked here.
 
-### Region settings presets and Copy from (new)
+### Region settings presets and Copy from
 
 - Type a name under **Region settings presets** and click **Save this region**: it stores the
   selected region's whole tuning (Wobble, Jell-o, Squish and Field settings). Leave the name
@@ -91,7 +93,7 @@ in section 11.
   Ctrl+Shift+Z to redo).
 - **Pick vertex groups…**: pick bone(s) from a multi-select list to fill the region from
   the skinning (tick *Also include child bones down the branch* for whole branches).
-- **Normalize weights (strongest = 100%)** (new): raises the region's paint so its strongest
+- **Normalize weights (strongest = 100%)**: raises the region's paint so its strongest
   spot is 100%, keeping the shape. Use it when a region barely moves at any setting: paint
   picked from bone weights can top out near 20%, and every stage multiplies by the paint.
 - The **overlay** shows the paint as colors: blue = 0, red = 1. Paint generously past the
@@ -110,17 +112,17 @@ Click **Apply region to other meshes…** and pick a method:
 
 - **Auto: same bones as the painted area** (default): reads which bones actually skin
   your painted verts and selects the matching verts on each target mesh. The
-  **weight share ≥ %** stepper controls how dominant a bone must be to count.
-- **By bone group**: reuses your last bone-group pick.
-- **By surface transfer**: projects the painted area through space onto each target
-  (**projection radius** stepper). Best when skeletons/skinning differ.
+  **bone share at least** stepper controls how dominant a bone must be to count.
+- **By vertex group**: reuses your last bone pick.
+- **By surface**: paint goes to whatever lies close by on each target (**How far to search**
+  stepper). Best when skeletons or skinning differ.
 
-Tick the target meshes, and optionally **Copy ALL regions of this mesh**. Copies carry every
+Tick the target meshes, and optionally **Copy all regions of this mesh**. Copies carry every
 stage's values and the colliders, and every overwrite is undoable (Ctrl+Z).
 
 ## 4. Colliders
 
-Colliders are shared by all stages.
+Jell-o, Squish and Field use the colliders. Wobble never collides.
 
 - **Mesh collider** (recommended): pick a skinned mesh (your body, or *(all meshes)*) and
   click *+ Add*. Arm/hand/finger bones are turned into smooth capsules, with merged hand
@@ -143,14 +145,18 @@ Stylized motion, all per region:
   softens it), liquid ripple.
 - **Extra jiggle modes**: sway (pendulum), twist, pulse (breathe), squash and stretch,
   turbulence.
-- **Surface**: cellulite.
+- **Clap**: splits the painted area into two halves that swing like pendulums. Bounces throw them
+  up and apart, then they swing back and knock together. *Clap circle* makes them swing round in
+  a loop, *Clap ripple* and *Clap flesh wave* send a wave across the skin on every knock. Clap 0 =
+  off. One region over both sides is all it needs.
 
 ## 6. Jell-o
 
 Tick **Simulate on a remeshed cage (smoother)**. The plugin copies your painted regions,
 remeshes the copy into even triangles in the background (about 2 s), simulates that cage,
 and projects the movement back. Your mesh's real topology never touches the solver, which is
-where the smoothness comes from. **Show / hide sim cage** lets you see it.
+where the smoothness comes from. **Show / hide sim cage** draws it over the body (the
+Field cages too, in green to yellow).
 
 A recipe that works well as a starting point:
 
@@ -160,8 +166,9 @@ A recipe that works well as a starting point:
 - **Seam max stretch** ≈ 0.01 to 0.05 (limits how fast movement ramps up away from the seam)
 - **Max stretch** small (≈ 0.01 to 0.06) to leash the interior
 
-**Contact boost and slap** adds an extra push-out under a deep press (*Boost* sliders) and
-a kick for fast hits (*Slap* sliders, *Slap power* 0 = off).
+**Max stretch from held edge** stops the middle of a big area from lagging far behind the edge
+that holds it. **Keep separate pieces apart** gives areas that only meet through unpainted skin
+their own part of the cage.
 
 ## 7. Squish
 
@@ -174,19 +181,18 @@ a kick for fast hits (*Slap* sliders, *Slap power* 0 = off).
   - **Evacuate: ALL bones**: nested child bones also move, for deeper local give.
   - **Evacuate: shift blob**: whole-region water-balloon shift, no bones needed.
 
-## 8. Field (new)
+## 8. Field
 
 The Field stage runs after Squish, on its **own remeshed cage**. Every enabled, painted region
 gets its **own cage, solver, settings and motion**, so breasts and thighs can have completely
 different effects and move independently. When the stage starts, the cages are built in the
 background, so give it a few seconds before the effects show.
 
-All its sections sit at the **bottom of the window**, folded inside **Field · Master**: open
-that one to see the rest.
+All its sections are folded inside **Field · Master**: open that one to see the rest.
 
 ### Field Mix
 
-First tick **Field · Master** to switch the stage on. Then **Field Mix** is set **per
+First switch on the light on **Field · Master**. Then **Field Mix** is set **per
 region**: 0 = off (the region looks exactly as the
 first three stages leave it), 1 = the full Field effect, and anything in between blends the
 two. Drag it on a live avatar to compare. New regions, and everything brought over from the
@@ -208,7 +214,7 @@ one-line description.
 | **Squish Organic** | the animated-character flesh preset | Very soft contact with strong squash & stretch and a wobble after impact |
 
 The **Ripple**, **Fat Jiggle**, **Inflate**, **Organic** and **Penetration** sections each have
-their own tick. Ticking one adds that effect on top of whatever family the preset picked.
+their own switch. Turning one on adds that effect on top of whatever family the preset picked.
 
 ### The Field sections
 
@@ -219,22 +225,22 @@ their own tick. Ticking one adds that effect on top of whatever family the prese
   collider), **Splay** and *Self Collision*. **Splay**: 0 = flesh flattens straight back
   under the collider. Higher = flesh near the collider's sides slides round it and bulges up
   beside it instead, which is the natural way out round an arm or finger.
-- **Push-out Ring** (tick to turn on): flesh pressed in by a collider comes back up as a soft
+- **Push-out Ring** (switch): flesh pressed in by a collider comes back up as a soft
   ring around the dent. *Amount* (1 = all of the pressed-in volume), *Distance*, *Width*.
-- **Lift** (tick): a push on part of the flesh (a hand under a breast) moves the whole mass,
+- **Lift** (switch): a push on part of the flesh (a hand under a breast) moves the whole mass,
   not just the touched spot. *Amount*, *Softness* (0 = the whole ball lifts as one firm piece,
   higher = the sides lag and droop), and how much of the push it follows *up/down*,
   *forward/back* (low stops arms shoving the whole breast out in front) and *sideways*.
-- **Inflate** (tick): internal pressure, so flesh away from the contact swells as the contact
+- **Inflate** (switch): internal pressure, so flesh away from the contact swells as the contact
   squashes it. *Pressure*.
-- **Organic** (*Organic Squash* tick): cartoon squash & stretch driven by the body's own
+- **Organic** (*Organic Squash* switch): cartoon squash & stretch driven by the body's own
   movement, nothing has to touch you. *Squish Intensity*, *Direction Influence*,
   *Collision Strength / Softness*, *Stiffness* (0 = soft fat, 1 = rigid),
   *Velocity Influence*, *Jiggle*.
-- **Penetration** (tick): channel behaviour: the walls open around the axis, grip it and
+- **Penetration** (switch): channel behaviour: the walls open around the axis, grip it and
   follow it. Works best with a *Cage Edge* of 6 mm or finer. *Grip Intensity*, *Tightness*,
   *Reach*, *Clench Amount / Speed* (a pulsing squeeze), *Jiggle*, *Collision Offset*,
-  *Smoothing*. *Wetness* is worked out but nothing uses it yet.
+  *Smoothing*.
 - **Impulse**: the shared "energy" that ripples and fat jiggle ride on.
   - *Impact Sensitivity*: how much energy a contact adds. Only speed *relative* to the
     painted area counts, so a slow press makes no wobble.
@@ -244,7 +250,7 @@ their own tick. Ticking one adds that effect on top of whatever family the prese
   - *Jerk Filter*: raise it if webcam or VMC tracking makes the flesh twitch all the time.
   - *Move needed (lower = easier)*: how hard a move must be to give a full-strength kick.
     At 60 a normal dance barely registers.
-- **Ripple** (tick): waves spreading out from an impact. **Where they start** (any mix; each
+- **Ripple** (switch): waves spreading out from an impact. **Where they start** (any mix; each
   one that applies sends its own wave):
   - *Start: outermost point (on a jolt)* (on by default): when you jolt or stop, the flesh
     claps out at its outermost point on the far side of the move, and the wave runs across
@@ -264,7 +270,7 @@ their own tick. Ticking one adds that effect on top of whatever family the prese
   size), *Frequency* (train mode only), *Wave Speed* (2 to 4 reads as a wave, much faster
   looks like the whole ball pulsing), *Decay*, *Wave Width*, *Wave Range* (about 2 reaches the
   opposite side), *Dent Depth* and *Smoothing*.
-- **Fat Jiggle** (tick): soft-fat tremor after an impact that returns exactly to rest.
+- **Fat Jiggle** (switch): soft-fat tremor after an impact that returns exactly to rest.
   *Amplitude* (a fraction of the region's own size: 0.06 is already generous),
   *Wobble Scale* (low = a few big masses, high = fine shivering), *Wobble Speed*,
   *Lateral Motion* (sideways slosh), *Normal Motion* (in-and-out shake), *Decay*, *Smoothing*.
@@ -272,8 +278,7 @@ their own tick. Ticking one adds that effect on top of whatever family the prese
   length in metres, 0.008 by default; smaller is finer and much slower), *Remesh Passes*,
   *Projection Average*, *Proxy Smooth*, and the stage's frame-rate savers: *Half Rate*,
   *Half Rate (blend)* and *Async Sim* (the Field maths runs on a background thread while the
-  frame renders: much higher fps, the effect shows one frame later, and it replaces Half Rate
-  while on).
+  frame renders: much higher fps, the effect shows one frame later).
 
 **Waves when you move, with nothing touching:** raise **Motion Sensitivity** (Impulse), keep
 *Start: outermost point (on a jolt)* ticked, and turn on **Ripple** or **Fat Jiggle**. If
@@ -298,7 +303,7 @@ Runs **once, after every stage**, on the finished body.
   - Leg garments (a leg harness, for example) follow thigh regions even when they are
     rigged to differently named leg bones than the ones your region was picked from.
     Nothing to set up.
-- **Skin guard (push cloth out of the skin)** (new): **Push clothes out of the skin** is the
+- **Skin guard (push cloth out of the skin)**: **Push clothes out of the skin** is the
   last clothes pass, on by default. Any part of a garment near the skin, followed or not, is
   pushed back **out of the body you actually see** this frame, with a soft bulge around each
   push. It only acts where the jiggle moved the body; everywhere else the clothes are left
@@ -312,6 +317,13 @@ Runs **once, after every stage**, on the finished body.
     (often under and between the breasts). Cloth sunk in by up to this much is lifted to just
     above the skin, even while nothing moves. 0 = leave the model's own clipping alone. Raise
     it slowly: too high can catch a sleeve or strap that really sits behind the body.
+- **Garments**: **Choose per garment...** lists every clothing mesh with **Off** (left alone),
+  **Follow** (moves with the body, with the skin guard), **Guard** (the body is tucked inside it)
+  or **Both**. Untouched garments are Both. Press **Save** to keep the choices.
+- **Tight fit** (in Garments): cloth that rests close to the skin is rebuilt on the finished body
+  every frame, so it hugs the skin. *Gap (mm)* is the smallest space kept, *Curve allowance* adds
+  room over curved skin, *Reach (mm)* sets how close cloth must rest to count. It keeps layers in
+  order, but does not stop one garment clipping through another.
 - **Tuck the body back in** (optional): instead of moving the clothes, pushes flesh back
   inside the garment covering it. It reshapes the body, so prefer moving the clothes; use
   this for garments that aren't moved onto the body. It only runs while **Squish** is on and
@@ -329,11 +341,13 @@ your avatar with no frame-rate savers first.
   - **Half-rate + smooth blend**: same cost, held frames blend between ticks.
   - **Async physics (worker thread)** (Wobble, Squish): the sim runs on a background
     thread; best FPS, one frame of physics delay. Jell-o has no worker-thread option.
-  - The options for one stage are mutually exclusive and untick each other.
+  - Half-rate and smooth blend replace each other; async can go with either.
   - The Field stage has its own *Half Rate*, *Half Rate (blend)* and *Async Sim* in
     **Field · Cage**.
   - Suggested slower-PC setup: Squish **async** on, Jell-o + Wobble **half-rate + smooth**,
     Field **Async Sim**.
+- If other programs keep the CPU busy, the suite notices and uses fewer helper threads by itself
+  until things calm down.
 - **Disable spring/dynamic bones**: native bone physics on the same body parts fights the
   mesh simulation. Leave it on (scoped to painted regions with *only bones driving painted
   regions*) unless you want both.
@@ -351,7 +365,7 @@ performance settings, in one go.
 - **Auto-load presets on model change**: the switch for all of the above.
 - **Manage presets...** opens a small window: rename a preset (type, then **Enter**: its
   auto-load rules follow the new name), **Load**, **Delete** (click twice to confirm).
-- **Manage auto-load...** opens another: an on/off tick per rule, editable name text
+- **Manage auto-load...** opens another: an on/off light per rule, editable name text
   (**Enter** saves), click the preset name to switch it to the next preset, **Delete**
   (click twice). It also shows what the current model is called, and marks rules that can
   never match.
@@ -364,6 +378,8 @@ Text boxes in those windows save on **Enter** only: clicking away puts the old t
 
 - **F10** (or **Show / hide colliders**): collider capsules on the avatar (the Field stage's
   in orange), collider details in the log, and the clothes follow logger.
+- **Sharpness overlay** (Performance and native bones): colours the body by how jagged it is.
+- **Meshes to skip...**: meshes the clothes follow leaves alone. It hides nothing on screen.
 - **F11**: dumps the displaced mesh, rest mesh and per-node field CSVs to
   `AppData\LocalLow\Suvidriel\VNyan\squishdebug\` and `fielddebug\` for offline analysis.
 - **Diagnostic files**: an empty `softfleshfield.perf.on` or `softfleshfield.followdiag.on`

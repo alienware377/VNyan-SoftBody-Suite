@@ -47,7 +47,12 @@ namespace SoftBodySuite.Wobble
         Vector3[] bakedVerts;
         Vector3[] bakedNormals;
         Vector3[] disp;             // per-vertex displacement accumulator
-        readonly List<Vector3> scratch = new List<Vector3>();
+        // one list each for the baked positions and normals, touched by nothing else: once a
+        // list's array is exactly the vertex count, Unity refills it in place every frame and
+        // it becomes bakedVerts / bakedNormals itself (no copy)
+        List<Vector3> scratchV = new List<Vector3>(), scratchN = new List<Vector3>();
+        static readonly System.Reflection.FieldInfo listItems = typeof(List<Vector3>).GetField("_items",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
 
         // overlay (weight-paint heatmap, Blender-style)
         GameObject overlayGO;
@@ -62,10 +67,24 @@ namespace SoftBodySuite.Wobble
         public Vector3[] BakedVerts { get { return bakedVerts; } }
         public Transform Root { get { return go != null ? go.transform : null; } }
 
+        // keeps the proxy at the inverse of the renderer's world scale (see ProxyScale)
+        // every frame, so a scale change after attach is followed
+        bool scaleLogged;
+        readonly SkinCheck skin = new SkinCheck();   // does Unity skin smr (see ProxyScale)
+        public void SyncScale()
+        {
+            if (go == null || smr == null) return;
+            Vector3 ls = smr.transform.lossyScale;
+            if (!ProxyScale.Sync(go.transform, ProxyScale.BakeScale(smr, ls, skin)) || scaleLogged) return;
+            scaleLogged = true;
+            Debug.Log("[Wobble] '" + smr.name + "' scale changed after attach: lossyScale=" + ls.ToString("0.###"));
+        }
+
         public void Attach(SkinnedMeshRenderer target, SquishMesh meshCfg, GameObject avatar, Animator anim)
         {
             Detach();
             smr = target; cfg = meshCfg;
+            skin.Forget();
             if (smr == null || smr.sharedMesh == null) return;
 
             baked = new Mesh(); baked.MarkDynamic();
@@ -78,6 +97,7 @@ namespace SoftBodySuite.Wobble
             bakedVerts = new Vector3[n];
             bakedNormals = new Vector3[n];
             disp = new Vector3[n];
+            scratchV = new List<Vector3>(); scratchN = new List<Vector3>();
             BuildWeldMap();
 
             go = new GameObject(smr.name + "_WobbleProxy");
@@ -85,6 +105,7 @@ namespace SoftBodySuite.Wobble
             go.transform.localPosition = Vector3.zero;
             go.transform.localRotation = Quaternion.identity;
             go.transform.localScale = Vector3.one;
+            ProxyScale.Sync(go.transform, ProxyScale.BakeScale(smr, smr.transform.lossyScale, skin));
             mf = go.AddComponent<MeshFilter>(); mf.sharedMesh = display;
             mr = go.AddComponent<MeshRenderer>();
             mr.sharedMaterials = smr.sharedMaterials;
@@ -98,6 +119,7 @@ namespace SoftBodySuite.Wobble
                 + " lossyScale=" + smr.transform.lossyScale.ToString("0.###")
                 + " bakeBounds=" + baked.bounds.size.ToString("0.###")
                 + " smrLocalBounds=" + smr.localBounds.size.ToString("0.###"));
+            ProxyScale.CheckBounds("[Wobble]", smr, baked.bounds, go.transform, skin);
 
             // build sims
             sims.Clear();
@@ -109,6 +131,7 @@ namespace SoftBodySuite.Wobble
                 sims.Add(s);
             }
             ResolveColliderMeshes(avatar);
+            BuildIndexLists();
         }
 
         public void ResolveRegionRefs(SquishSim s, GameObject avatar, Animator anim)
@@ -185,10 +208,16 @@ namespace SoftBodySuite.Wobble
                 if (!colMeshCloud.TryGetValue(kv.Key, out cloud)) { cloud = new MeshColliderCloud(); colMeshCloud[kv.Key] = cloud; }
                 cloud.pts.Clear();
                 Transform ctr = csmr.transform;
+                bool cScaled = ProxyScale.Scaled(ProxyScale.BakeScale(csmr, ctr.lossyScale));
+                Matrix4x4 cM = cScaled ? ProxyScale.BakeToWorld(ctr) : Matrix4x4.identity;
+                // another plugin (SoftDent) presses the hands in itself: leave hand skin out
+                bool[] handV = Handoff.HandsOut ? Handoff.HandVerts(csmr) : null;
+                if (handV != null && handV.Length != cv.Length) handV = null;
                 for (int i = 0; i < cv.Length; i += stride)
                 {
                     if (self && selfExclude != null && selfExclude.Contains(i)) continue;
-                    cloud.pts.Add(tr.InverseTransformPoint(ctr.TransformPoint(cv[i])));
+                    if (handV != null && handV[i]) continue;
+                    cloud.pts.Add(tr.InverseTransformPoint(cScaled ? cM.MultiplyPoint3x4(cv[i]) : ctr.TransformPoint(cv[i])));
                 }
                 // radius: use the largest radius any collider entry asked for on this mesh
                 float rad = 0.015f;
@@ -314,14 +343,31 @@ namespace SoftBodySuite.Wobble
             if (colBakeScratch != null) Object.Destroy(colBakeScratch);
             go = null; overlayGO = null; baked = null; display = null; smr = null; colBakeScratch = null;
             sims.Clear(); colMeshSmr.Clear(); colMeshCloud.Clear();
+            // no index lists until the next Attach finishes: if it stops partway, the full
+            // passes run instead of lists that belong to another mesh
+            dispIdx = null; readIdx = null;
         }
 
         public void Frame(float dt, int substeps, Vector3 worldDown, bool simEnabled)
         {
             if (!Alive) { return; }
-            CollectAsync();   // never tear arrays out from under a running worker
+            long tm = SoftBodySuite.Field.FieldDiag.Stamp();
+            // With asyncNoWait on, a worker that is still busy is not waited for: this frame
+            // keeps the last offsets and skips the kick (see HoldFrame). Off by default.
+            // (never more than a few in a row, so a worker that hangs still gets noticed)
+            bool busyHold = asyncNoWait && asyncKicked && dispIdx != null && holdRun < 4 && !asyncDone.IsSet;
+            if (!busyHold) { holdRun = 0; CollectAsync(); }   // never tear arrays out from under a running worker
+            SoftBodySuite.Field.FieldDiag.Lap(ref tm, "m.wob.wait");
+            // rare self-checks of the faster paths below (the P2 methods)
+            bool p2 = ++p2Tick >= 600;
+            if (p2) { p2Tick = 0; p2KickDue = true; }
             smr.BakeMesh(baked);
+            SoftBodySuite.Field.FieldDiag.Lap(ref tm, "m.wob.bake");
+            // a mesh of another size goes into a list of its own: scratchV's array may be
+            // bakedVerts itself, and reading it there would overwrite the last good frame
+            List<Vector3> scratch = baked.vertexCount == bakedVerts.Length ? scratchV : new List<Vector3>();
             baked.GetVertices(scratch);
+            SoftBodySuite.Field.FieldDiag.Lap(ref tm, "m.wob.readV");
             if (scratch.Count != bakedVerts.Length)
             {
                 // the renderer's mesh was swapped out from under us (outfit systems etc.)
@@ -330,49 +376,107 @@ namespace SoftBodySuite.Wobble
                 Detach();
                 return;
             }
-            scratch.CopyTo(bakedVerts);
-            baked.GetNormals(scratch);
-            if (scratch.Count == bakedVerts.Length)
-                scratch.CopyTo(bakedNormals);
-
-            System.Array.Clear(disp, 0, disp.Length);
+            Vector3[] la = ListItems(scratchV);
+            if (la != null && la.Length == bakedVerts.Length) bakedVerts = la;
+            else scratchV.CopyTo(bakedVerts);
+            // a region switched back on starts from rest: its motion trackers sat frozen
+            // while it was off and would read the whole gap as one big jerk
+            // (not on a hold frame: the worker is still stepping these sims)
+            if (!busyHold)
+                for (int r = 0; r < sims.Count; r++)
+                {
+                    if (sims[r].pendingLog != null) { Debug.Log(sims[r].pendingLog); sims[r].pendingLog = null; }
+                    if (sims[r].p2Log != null) { SoftBodySuite.Field.FieldDiag.Check(sims[r].p2Log); sims[r].p2Log = null; }
+                    if (p2 && SquishSim.p2SpringChecks < 8) sims[r].p2Due = true;
+                    if (p2) sims[r].P3Due();
+                    bool on = sims[r].cfg.enabled;
+                    if (on && !sims[r].wasOn) sims[r].ResetState();
+                    sims[r].wasOn = on;
+                }
+            // a mesh without normals keeps the last ones: reading would only empty the list,
+            // whose array may be bakedNormals itself
+            if (baked.HasVertexAttribute(UnityEngine.Rendering.VertexAttribute.Normal))
+            {
+                baked.GetNormals(scratchN);
+                if (scratchN.Count == bakedVerts.Length)
+                {
+                    Vector3[] ln = ListItems(scratchN);
+                    if (ln != null && ln.Length == bakedNormals.Length) bakedNormals = ln;
+                    else scratchN.CopyTo(bakedNormals);
+                }
+            }
+            SoftBodySuite.Field.FieldDiag.Lap(ref tm, "m.wob.readN");
+            if (p2 && p2ReadChecks < 8) P2ReadCheck();
+            if (busyHold) { HoldFrame(); return; }
 
             frameFlip = !frameFlip;
             bool hrAny = halfRate || halfRateLerp;
             bool useAsync = asyncSim && !asyncBroken && simEnabled;
             bool computeFrame = !hrAny || frameFlip;
+            // decided before the kick below can allocate asyncOut: a new one holds no result
+            bool showAsync = useAsync && asyncOut != null && asyncOut.Length == disp.Length;
+            // Last frame's offsets only ever sit on the vertices a region can write, so only
+            // those are cleared. The async show writes every one of them anyway, which makes
+            // the clear redundant there.
+            if (p2 && p2DispChecks < 8 && dispIdx != null) P2DispCheck();
+            if (!(showAsync && dispIdx != null)) ClearDisp();
+            SoftBodySuite.Field.FieldDiag.Lap(ref tm, "m.wob.clear");
+            // overall jiggle strength: scale the shown offset (the sim's own state is untouched,
+            // so the motion keeps its timing and shape). Downstream stages read this disp.
+            float js = SoftBodySuite.JiggleGlobal.strength;
+            bool scale = js != 1f;
+            bool added = false;   // disp already scaled and added into bakedVerts
             if (useAsync)
             {
-                // show the freshest worker result; with lerp on, ease toward it
-                if (asyncOut != null && asyncOut.Length == disp.Length)
-                {
-                    if (halfRateLerp)
-                    {
-                        if (heldDisp == null || heldDisp.Length != disp.Length) heldDisp = new Vector3[disp.Length];
-                        Vector3[] hd = heldDisp, ao = asyncOut;
-                        SoftBodySuite.Field.ParallelLoop.For(hd.Length, delegate (int lo, int hi)
-                        {
-                            for (int li = lo; li < hi; li++) hd[li] = Vector3.Lerp(hd[li], ao[li], 0.5f);
-                        });
-                        System.Array.Copy(heldDisp, disp, disp.Length);
-                    }
-                    else System.Array.Copy(asyncOut, disp, disp.Length);
-                }
+                // the kick checks wait for the next frame that kicks (600 is even, so with half
+                // rate a check frame could always fall on a frame that does not)
+                bool kickChk = computeFrame && p2KickDue;
+                if (kickChk) p2KickDue = false;
                 if (computeFrame)
                 {
+                    // the worker's inputs, taken before this frame's offsets go into bakedVerts
                     Vector3 aDown = go.transform.InverseTransformDirection(worldDown);
                     if (asyncBaked == null || asyncBaked.Length != bakedVerts.Length)
                     { asyncBaked = new Vector3[bakedVerts.Length]; asyncNormals = new Vector3[bakedVerts.Length]; }
                     if (asyncOut == null || asyncOut.Length != disp.Length) asyncOut = new Vector3[disp.Length];
-                    System.Array.Copy(bakedVerts, asyncBaked, bakedVerts.Length);
-                    System.Array.Copy(bakedNormals, asyncNormals, bakedNormals.Length);
+                    if (readIdx != null)
+                    {
+                        // the worker only ever reads each node's own vertex: copy just those
+                        int[] ri = readIdx;
+                        Vector3[] bv = bakedVerts, bn = bakedNormals, ab = asyncBaked, an = asyncNormals;
+                        for (int k = 0; k < ri.Length; k++) { int v = ri[k]; ab[v] = bv[v]; an[v] = bn[v]; }
+                        if (kickChk && p2GatherChecks < 8) P2GatherCheck();
+                    }
+                    else
+                    {
+                        System.Array.Copy(bakedVerts, asyncBaked, bakedVerts.Length);
+                        System.Array.Copy(bakedNormals, asyncNormals, bakedNormals.Length);
+                    }
                     for (int r = 0; r < sims.Count; r++) sims[r].CaptureFrameInputs(go.transform);
                     asyncPdt = hrAny ? Mathf.Min(dt * 2f, 0.05f) : dt;
                     asyncLocalDown = aDown; asyncSubsteps = substeps;
-                    System.Array.Clear(asyncOut, 0, asyncOut.Length);
-                    asyncDone.Reset(); asyncKicked = true;
-                    System.Threading.ThreadPool.QueueUserWorkItem(AsyncJob);
                 }
+                SoftBodySuite.Field.FieldDiag.Lap(ref tm, "m.wob.gather");
+                // show the freshest worker result; with lerp on, ease toward it
+                if (showAsync)
+                {
+                    if (halfRateLerp && (heldDisp == null || heldDisp.Length != disp.Length)) heldDisp = new Vector3[disp.Length];
+                    ShowAsync(halfRateLerp, scale, js, p2);
+                    added = true;
+                }
+                SoftBodySuite.Field.FieldDiag.Lap(ref tm, "m.wob.show");
+                // the worker is idle here: the result just shown and its wave numbers match
+                if (ClapWaveFeed.Wanted) ShareClapWave();
+                if (computeFrame)
+                {
+                    if (kickChk && p2ClearChecks < 8 && dispIdx != null) P2ClearCheck();
+                    // asyncOut is cleared by the worker itself: nothing here reads it again
+                    // before the next frame's CollectAsync
+                    asyncDone.Reset(); asyncKicked = true;
+                    if (asyncCb == null) asyncCb = AsyncJob;
+                    System.Threading.ThreadPool.QueueUserWorkItem(asyncCb);
+                }
+                SoftBodySuite.Field.FieldDiag.Lap(ref tm, "m.wob.kick");
             }
             else if (simEnabled && hrAny && !frameFlip && heldValid && heldDisp != null && heldDisp.Length == disp.Length)
             {
@@ -395,6 +499,7 @@ namespace SoftBodySuite.Wobble
                 for (int r = 0; r < sims.Count; r++)
                     if (sims[r].cfg.enabled)
                         sims[r].FieldAndWrite(bakedVerts, bakedNormals, disp, pdt, SimsAsList(), go.transform);
+                if (ClapWaveFeed.Wanted) ShareClapWave();
                 if (heldDisp == null || heldDisp.Length != disp.Length) { heldDisp = new Vector3[disp.Length]; heldPrev = new Vector3[disp.Length]; }
                 if (heldPrev == null || heldPrev.Length != disp.Length) heldPrev = new Vector3[disp.Length];
                 if (halfRateLerp && heldValid)
@@ -409,26 +514,97 @@ namespace SoftBodySuite.Wobble
                 heldValid = true;
             }
 
-            Vector3[] bvw = bakedVerts, dpw = disp;
-            // overall jiggle strength: scale the shown offset (the sim's own state is untouched,
-            // so the motion keeps its timing and shape). Downstream stages read this disp.
-            float js = SoftBodySuite.JiggleGlobal.strength;
-            if (js != 1f) SoftBodySuite.Field.ParallelLoop.For(dpw.Length, delegate (int lo, int hi)
+            if (!added)
             {
-                for (int i = lo; i < hi; i++) dpw[i] *= js;
-            });
-            SoftBodySuite.Field.ParallelLoop.For(bvw.Length, delegate (int lo, int hi)
-            {
-                for (int i = lo; i < hi; i++) bvw[i] += dpw[i];
-            });
-            // Upload only what someone can see. In the suite jell-o always runs after us,
-            // so this mesh is hidden and the next stage takes our arrays directly: pushing
-            // all 38k verts + normals into it every frame was pure cost.
+                int[] di = dispIdx;
+                // Everywhere outside dispIdx disp is zero and stays zero when scaled by a
+                // non-negative factor, so adding it there changes nothing (a negative factor
+                // would leave minus zeros behind, so that case takes the whole body).
+                if (di != null && (!scale || js >= 0f))
+                {
+                    bool chk = p2 && p2AddChecks < 8;
+                    if (chk) P2AddSnap();
+                    AddOffsets(di, bakedVerts, disp, scale, js);
+                    if (chk) P2AddCompare(scale, js);
+                }
+                else
+                {
+                    Vector3[] bvw = bakedVerts, dpw = disp;
+                    float jsw = js; bool scw = scale;
+                    // (scaled and added in one pass over the body instead of two)
+                    SoftBodySuite.Field.ParallelLoop.For(bvw.Length, delegate (int lo, int hi)
+                    {
+                        for (int i = lo; i < hi; i++)
+                        {
+                            if (scw) dpw[i] *= jsw;
+                            bvw[i] += dpw[i];
+                        }
+                    });
+                }
+            }
+            FinishFrame();
+            SoftBodySuite.Field.FieldDiag.Lap(ref tm, "m.wob.add");
+        }
+
+        // Upload only what someone can see. In the suite jell-o always runs after us,
+        // so this mesh is hidden and the next stage takes our arrays directly: pushing
+        // all 38k verts + normals into it every frame was pure cost.
+        void FinishFrame()
+        {
             if ((mr != null && mr.enabled) || overlayGO != null) UploadDisplay();
             wobFramed = true;
             // fixed expanded bounds once: per-frame RecalculateBounds is a full-mesh scan
             if (!dispBoundsSet) { display.bounds = new Bounds(display.bounds.center, display.bounds.size + Vector3.one * 2f); dispBoundsSet = true; }
         }
+
+        // disp is zero outside dispIdx (see BuildIndexLists), so those are the only entries to clear
+        void ClearDisp()
+        {
+            int[] di = dispIdx;
+            if (di == null) { System.Array.Clear(disp, 0, disp.Length); return; }
+            Vector3[] d = disp; Vector3 z = Vector3.zero;
+            for (int k = 0; k < di.Length; k++) d[di[k]] = z;
+        }
+
+        // scale (when asked) and add the offsets into the body, on the vertices a region writes
+        static void AddOffsets(int[] di, Vector3[] bv, Vector3[] dp, bool scale, float js)
+        {
+            if (scale)
+                for (int k = 0; k < di.Length; k++)
+                {
+                    int m = di[k];
+                    Vector3 d = dp[m];
+                    d.x *= js; d.y *= js; d.z *= js;
+                    dp[m] = d;
+                    Vector3 p = bv[m];
+                    bv[m] = new Vector3(p.x + d.x, p.y + d.y, p.z + d.z);
+                }
+            else
+                for (int k = 0; k < di.Length; k++)
+                {
+                    int m = di[k];
+                    Vector3 d = dp[m], p = bv[m];
+                    bv[m] = new Vector3(p.x + d.x, p.y + d.y, p.z + d.z);
+                }
+        }
+
+        // Frame on which the worker had not finished and asyncNoWait is on: the fresh skinning
+        // still goes out, with the offsets of the frame before (disp was left alone). The sims
+        // are not touched at all, since the worker is stepping them.
+        void HoldFrame()
+        {
+            int[] di = dispIdx; Vector3[] bv = bakedVerts, dp = disp;
+            for (int k = 0; k < di.Length; k++)
+            {
+                int m = di[k];
+                Vector3 d = dp[m], p = bv[m];
+                bv[m] = new Vector3(p.x + d.x, p.y + d.y, p.z + d.z);
+            }
+            holdRun++;
+            FinishFrame();
+        }
+        public static bool asyncNoWait;              // option: do not wait for a late worker, hold the last offsets
+        int holdRun;
 
         bool wobFramed;   // bakedVerts holds a real frame (all zeros before the first one)
         void UploadDisplay()
@@ -445,6 +621,7 @@ namespace SoftBodySuite.Wobble
         Vector3[] asyncBaked, asyncNormals, asyncOut;
         bool asyncKicked, asyncBroken;
         float asyncPdt; Vector3 asyncLocalDown; int asyncSubsteps;
+        System.Threading.WaitCallback asyncCb;
 
         void CollectAsync()
         {
@@ -457,10 +634,41 @@ namespace SoftBodySuite.Wobble
             asyncKicked = false;
         }
 
+        // Hands the clap flesh wave to SoftDent (ClapWaveFeed): the per-vertex distances and
+        // weights twice a second, this frame's fronts and depths every frame.
+        float cwShareNext;
+        float[] cwShareVert;
+
+        void ShareClapWave()
+        {
+            SquishSim s = null;
+            for (int r = 0; r < sims.Count; r++)
+                if (sims[r].cfg.enabled && sims[r].ClapWaveShareable) { s = sims[r]; break; }
+            if (s == null || smr == null || smr.sharedMesh == null) return;
+            if (Time.unscaledTime >= cwShareNext || !ReferenceEquals(ClapWaveFeed.mesh, smr))
+            {
+                cwShareNext = Time.unscaledTime + 0.5f;
+                int nv = smr.sharedMesh.vertexCount;
+                if (cwShareVert == null || cwShareVert.Length != 2 * nv) cwShareVert = new float[2 * nv];
+                for (int i = 0; i < nv; i++) { cwShareVert[2 * i] = -1f; cwShareVert[2 * i + 1] = 0f; }
+                s.ClapWaveVerts(cwShareVert);
+                ClapWaveFeed.mesh = smr;
+                ClapWaveFeed.vert = cwShareVert;
+                ClapWaveFeed.vertVersion++;
+            }
+            s.ClapWaveFrame(ClapWaveFeed.frame, go.transform);
+            ClapWaveFeed.frameAt = Time.frameCount;
+        }
+
         void AsyncJob(object state)
         {
             try
             {
+                // the last result is cleared here rather than on the main thread, and only where
+                // a region can have written: the rest of asyncOut has stayed zero all along
+                int[] di = dispIdx; Vector3[] ao = asyncOut;
+                if (di != null) { Vector3 z = Vector3.zero; for (int k = 0; k < di.Length; k++) ao[di[k]] = z; }
+                else System.Array.Clear(ao, 0, ao.Length);
                 float sdt = asyncPdt / Mathf.Max(1, asyncSubsteps);
                 for (int s2 = 0; s2 < asyncSubsteps; s2++)
                     for (int r = 0; r < sims.Count; r++)
@@ -479,6 +687,284 @@ namespace SoftBodySuite.Wobble
         bool frameFlip; Vector3[] heldDisp, heldPrev; bool heldValid; bool dispBoundsSet;
 
         List<SquishSim> SimsAsList() { return sims; }
+
+        // the list's own array (GetVertices / GetNormals fill it in place)
+        static Vector3[] ListItems(List<Vector3> l)
+        {
+            if (listItems == null) return null;
+            try { return listItems.GetValue(l) as Vector3[]; }
+            catch (System.Exception) { return null; }
+        }
+
+        // ---------- index lists for the passes over the body ----------
+        // dispIdx: every vertex a region has ever been able to write, ascending. It only grows
+        // while disp keeps its size: heldDisp goes on easing a removed region's last offsets
+        // toward zero (they halve down to the smallest denormal and stay there), so those
+        // vertices must stay in the pass. Everywhere else heldDisp, asyncOut and disp are zero.
+        // readIdx: every node's own vertex, all the worker ever reads from asyncBaked/asyncNormals.
+        // Rebuilt wherever the sims change (Attach, RebuildSims), never while the worker runs.
+        bool[] everMember;
+        int[] dispIdx, readIdx;
+
+        void BuildIndexLists()
+        {
+            int nv = disp != null ? disp.Length : 0;
+            if (everMember == null || everMember.Length != nv) everMember = new bool[nv];
+            bool[] rd = new bool[nv];
+            for (int r = 0; r < sims.Count; r++)
+            {
+                SquishSim s = sims[r];
+                int[][] mem = s.Members;
+                if (mem != null)
+                    for (int i = 0; i < mem.Length; i++)
+                    {
+                        int[] mm = mem[i];
+                        if (mm == null) continue;
+                        for (int j = 0; j < mm.Length; j++) if (mm[j] >= 0 && mm[j] < nv) everMember[mm[j]] = true;
+                    }
+                if (s.idx != null)
+                    for (int i = 0; i < s.idx.Length; i++) if (s.idx[i] >= 0 && s.idx[i] < nv) rd[s.idx[i]] = true;
+            }
+            // and whatever an older result still holds
+            MarkNonZero(heldDisp, everMember);
+            MarkNonZero(asyncOut, everMember);
+            dispIdx = Indices(everMember);
+            readIdx = Indices(rd);
+        }
+
+        // marks every entry that is not exactly +0 (1/x tells -0 apart; NaN fails the == test)
+        static void MarkNonZero(Vector3[] a, bool[] mask)
+        {
+            if (a == null || a.Length != mask.Length) return;
+            for (int i = 0; i < a.Length; i++)
+            {
+                Vector3 v = a[i];
+                if (!(v.x == 0f && v.y == 0f && v.z == 0f) || 1f / v.x < 0f || 1f / v.y < 0f || 1f / v.z < 0f) mask[i] = true;
+            }
+        }
+
+        static int[] Indices(bool[] mask)
+        {
+            int c = 0;
+            for (int i = 0; i < mask.Length; i++) if (mask[i]) c++;
+            int[] r = new int[c];
+            c = 0;
+            for (int i = 0; i < mask.Length; i++) if (mask[i]) r[c++] = i;
+            return r;
+        }
+
+        // ---------- async show: one pass over dispIdx ----------
+        // Ease heldDisp toward the worker's result (or take it as it is), scale it, add it to the
+        // body. Per vertex these are the float operations of the old lerp pass followed by the
+        // old scale/add pass (FuseRef), stored in the same order: Vector3.Lerp is
+        // a + (b - a) * Clamp01(t) per component, op_Multiply and op_Addition one expression each.
+        // Outside dispIdx the old passes only ever added zero.
+        int[] fIdx; Vector3[] fHd, fAo, fDd, fBv; float fJs; bool fScale, fLerp;
+
+        void ShowAsync(bool lerp, bool scale, float js, bool p2)
+        {
+            if (dispIdx == null)
+            {
+                FuseRef(lerp ? heldDisp : null, asyncOut, disp, bakedVerts, lerp, scale, js);
+                return;
+            }
+            bool chk = p2 && p2FuseChecks < 8;
+            if (chk) P2FuseSnap();
+            fIdx = dispIdx; fHd = heldDisp; fAo = asyncOut; fDd = disp; fBv = bakedVerts;
+            fJs = js; fScale = scale; fLerp = lerp;
+            // one thread: a few thousand vertices are less work than waking the pool for them
+            FuseChunk(0, fIdx.Length);
+            if (chk) P2FuseCompare(lerp, scale, js);
+        }
+
+        void FuseChunk(int lo, int hi)
+        {
+            int[] di = fIdx; Vector3[] hd = fHd, ao = fAo, dd = fDd, bv = fBv;
+            float js = fJs; bool scale = fScale, lerp = fLerp;
+            for (int k = lo; k < hi; k++)
+            {
+                int m = di[k];
+                Vector3 a = ao[m];
+                float vx, vy, vz;
+                if (lerp)
+                {
+                    Vector3 h = hd[m];
+                    vx = h.x + (a.x - h.x) * 0.5f;
+                    vy = h.y + (a.y - h.y) * 0.5f;
+                    vz = h.z + (a.z - h.z) * 0.5f;
+                    hd[m] = new Vector3(vx, vy, vz);
+                }
+                else { vx = a.x; vy = a.y; vz = a.z; }
+                if (scale) { vx = vx * js; vy = vy * js; vz = vz * js; }
+                dd[m] = new Vector3(vx, vy, vz);
+                Vector3 p = bv[m];
+                bv[m] = new Vector3(p.x + vx, p.y + vy, p.z + vz);
+            }
+        }
+
+        // the two passes over the whole body that ShowAsync replaced, kept for its self-check
+        static void FuseRef(Vector3[] hd, Vector3[] ao, Vector3[] dd, Vector3[] bv, bool lerp, bool scale, float js)
+        {
+            if (lerp)
+                for (int li = 0; li < hd.Length; li++) { Vector3 v = Vector3.Lerp(hd[li], ao[li], 0.5f); hd[li] = v; dd[li] = v; }
+            else System.Array.Copy(ao, dd, dd.Length);
+            for (int i = 0; i < bv.Length; i++)
+            {
+                if (scale) dd[i] *= js;
+                bv[i] += dd[i];
+            }
+        }
+
+        // ---------- pass 2 self-checks ----------
+        // Once every 600 frames, the first 8 of each per session: the old code runs on copies
+        // of the same inputs and the results are compared element by element.
+        int p2Tick; bool p2KickDue;
+        static int p2ReadChecks, p2GatherChecks, p2ClearChecks, p2FuseChecks, p2DispChecks, p2AddChecks;
+        Vector3[] chkHd, chkAo, chkDd, chkBv; bool chkHdOk;
+        List<Vector3> chkListV, chkListN;
+
+        static Vector3[] P2Copy(Vector3[] src, Vector3[] dst)
+        {
+            if (dst == null || dst.Length != src.Length) dst = new Vector3[src.Length];
+            System.Array.Copy(src, dst, src.Length);
+            return dst;
+        }
+
+        // bakedVerts / bakedNormals read straight from the lists: read the mesh again the old
+        // way and compare
+        void P2ReadCheck()
+        {
+            p2ReadChecks++;
+            if (chkListV == null) { chkListV = new List<Vector3>(); chkListN = new List<Vector3>(); }
+            baked.GetVertices(chkListV);
+            bool nrm = baked.HasVertexAttribute(UnityEngine.Rendering.VertexAttribute.Normal);
+            if (nrm) baked.GetNormals(chkListN);
+            int nv = bakedVerts.Length, diff = 0; float big = 0f;
+            bool vOk = chkListV.Count == nv, nOk = nrm && chkListN.Count == nv;
+            for (int i = 0; i < nv; i++)
+            {
+                bool d = false;
+                if (vOk && !SquishSim.P2Same(chkListV[i], bakedVerts[i])) { d = true; SquishSim.P2Big(chkListV[i], bakedVerts[i], ref big); }
+                if (nOk && !SquishSim.P2Same(chkListN[i], bakedNormals[i])) d = true;
+                if (d) diff++;
+            }
+            if (!vOk) diff = nv;   // the old copy would not have happened at all
+            SoftBodySuite.Field.FieldDiag.Check(SquishSim.P2Line("wobble bake read", diff, nv, big));
+            if (p2ReadChecks >= 8) { chkListV = null; chkListN = null; }
+        }
+
+        // the worker gets only readIdx: the full copy it skipped must agree at every vertex
+        // any region reads
+        void P2GatherCheck()
+        {
+            p2GatherChecks++;
+            int diff = 0, total = 0; float big = 0f;
+            int nv = asyncBaked.Length;
+            for (int r = 0; r < sims.Count; r++)
+            {
+                int[] id = sims[r].idx;
+                if (id == null) continue;
+                for (int i = 0; i < id.Length; i++)
+                {
+                    int v = id[i];
+                    if (v < 0 || v >= nv) continue;
+                    total++;
+                    bool d = false;
+                    if (!SquishSim.P2Same(asyncBaked[v], bakedVerts[v])) { d = true; SquishSim.P2Big(asyncBaked[v], bakedVerts[v], ref big); }
+                    if (!SquishSim.P2Same(asyncNormals[v], bakedNormals[v])) d = true;
+                    if (d) diff++;
+                }
+            }
+            SoftBodySuite.Field.FieldDiag.Check(SquishSim.P2Line("wobble kick gather", diff, total, big));
+        }
+
+        // the worker clears only dispIdx of asyncOut: the full clear it skipped would have
+        // changed nothing if everything else is already zero
+        void P2ClearCheck()
+        {
+            p2ClearChecks++;
+            int diff = 0, total = 0; float big = 0f;
+            Vector3 z = Vector3.zero;
+            int nv = Mathf.Min(asyncOut.Length, everMember != null ? everMember.Length : 0);
+            for (int i = 0; i < nv; i++)
+            {
+                if (everMember[i]) continue;
+                total++;
+                if (!SquishSim.P2Same(asyncOut[i], z)) { diff++; SquishSim.P2Big(asyncOut[i], z, ref big); }
+            }
+            SoftBodySuite.Field.FieldDiag.Check(SquishSim.P2Line("wobble kick clear", diff, total, big));
+        }
+
+        // disp must hold only zeros outside dispIdx, or clearing dispIdx alone would leave
+        // something behind that the full clear removed
+        void P2DispCheck()
+        {
+            p2DispChecks++;
+            int diff = 0, total = 0; float big = 0f;
+            Vector3 z = Vector3.zero;
+            int nv = Mathf.Min(disp.Length, everMember != null ? everMember.Length : 0);
+            for (int i = 0; i < nv; i++)
+            {
+                if (everMember[i]) continue;
+                total++;
+                if (!SquishSim.P2Same(disp[i], z)) { diff++; SquishSim.P2Big(disp[i], z, ref big); }
+            }
+            SoftBodySuite.Field.FieldDiag.Check(SquishSim.P2Line("wobble disp clear", diff, total, big));
+        }
+
+        // the scale-and-add over dispIdx against the old pass over the whole body
+        Vector3[] chkAddD, chkAddV;
+        void P2AddSnap()
+        {
+            chkAddD = P2Copy(disp, chkAddD);
+            chkAddV = P2Copy(bakedVerts, chkAddV);
+        }
+
+        void P2AddCompare(bool scale, float js)
+        {
+            p2AddChecks++;
+            for (int i = 0; i < chkAddV.Length; i++)
+            {
+                if (scale) chkAddD[i] *= js;
+                chkAddV[i] += chkAddD[i];
+            }
+            int nv = disp.Length, diff = 0; float big = 0f;
+            for (int i = 0; i < nv; i++)
+            {
+                bool d = false;
+                if (!SquishSim.P2Same(chkAddD[i], disp[i])) { d = true; SquishSim.P2Big(chkAddD[i], disp[i], ref big); }
+                if (!SquishSim.P2Same(chkAddV[i], bakedVerts[i])) { d = true; SquishSim.P2Big(chkAddV[i], bakedVerts[i], ref big); }
+                if (d) diff++;
+            }
+            SoftBodySuite.Field.FieldDiag.Check(SquishSim.P2Line("wobble sync add", diff, nv, big));
+            if (p2AddChecks >= 8) { chkAddD = null; chkAddV = null; }
+        }
+
+        void P2FuseSnap()
+        {
+            chkHdOk = heldDisp != null && heldDisp.Length == disp.Length;
+            if (chkHdOk) chkHd = P2Copy(heldDisp, chkHd);
+            chkAo = P2Copy(asyncOut, chkAo);
+            chkDd = P2Copy(disp, chkDd);
+            chkBv = P2Copy(bakedVerts, chkBv);
+        }
+
+        void P2FuseCompare(bool lerp, bool scale, float js)
+        {
+            p2FuseChecks++;
+            FuseRef(chkHdOk ? chkHd : null, chkAo, chkDd, chkBv, lerp, scale, js);
+            int nv = disp.Length, diff = 0; float big = 0f;
+            for (int i = 0; i < nv; i++)
+            {
+                bool d = false;
+                if (!SquishSim.P2Same(chkDd[i], disp[i])) { d = true; SquishSim.P2Big(chkDd[i], disp[i], ref big); }
+                if (!SquishSim.P2Same(chkBv[i], bakedVerts[i])) { d = true; SquishSim.P2Big(chkBv[i], bakedVerts[i], ref big); }
+                if (chkHdOk && !SquishSim.P2Same(chkHd[i], heldDisp[i])) { d = true; SquishSim.P2Big(chkHd[i], heldDisp[i], ref big); }
+                if (d) diff++;
+            }
+            SoftBodySuite.Field.FieldDiag.Check(SquishSim.P2Line("wobble async show", diff, nv, big));
+            if (p2FuseChecks >= 8) { chkHd = null; chkAo = null; chkDd = null; chkBv = null; }
+        }
 
         // ---------- weight-paint overlay ----------
         public void SetOverlay(bool on)
@@ -626,6 +1112,8 @@ namespace SoftBodySuite.Wobble
             target.BakeMesh(tmp);
             Vector3[] tv = tmp.vertices;
             Transform tt = target.transform;
+            bool tScaled = ProxyScale.Scaled(ProxyScale.BakeScale(target, tt.lossyScale));
+            Matrix4x4 tM = tScaled ? ProxyScale.BakeToWorld(tt) : Matrix4x4.identity;
 
             float cell = Mathf.Max(0.005f, radius);
             Dictionary<long, List<int>> hash = new Dictionary<long, List<int>>();
@@ -640,7 +1128,7 @@ namespace SoftBodySuite.Wobble
             float r2 = radius * radius;
             for (int i = 0; i < tv.Length; i++)
             {
-                Vector3 wp = tt.TransformPoint(tv[i]);
+                Vector3 wp = tScaled ? tM.MultiplyPoint3x4(tv[i]) : tt.TransformPoint(tv[i]);
                 int cx = Mathf.FloorToInt(wp.x / cell), cy = Mathf.FloorToInt(wp.y / cell), cz = Mathf.FloorToInt(wp.z / cell);
                 float best = 0f;
                 for (int dx = -1; dx <= 1; dx++)
@@ -678,7 +1166,13 @@ namespace SoftBodySuite.Wobble
         // full re-attach; used after paint strokes / blur / undo).
         public void RebuildSims(GameObject avatar, Animator anim)
         {
+            // a paint rebuild comes in mid-frame, while this frame's worker may still be
+            // stepping the old sims: let it finish before the list changes under it
+            CollectAsync();
             if (!Alive || cfg == null) return;
+            // full passes until the lists match the new sims (a region that fails to build
+            // must not leave writes outside them)
+            dispIdx = null; readIdx = null;
             // the sims are built from the display mesh, which is no longer uploaded while
             // hidden: give it this frame's shape first, exactly what it used to hold
             if (wobFramed && bakedVerts != null && display != null && display.vertexCount == bakedVerts.Length) UploadDisplay();
@@ -691,6 +1185,7 @@ namespace SoftBodySuite.Wobble
                 sims.Add(s);
             }
             ResolveColliderMeshes(avatar);
+            BuildIndexLists();
         }
 
         // ---------- vertex welding (dupes along UV seams / hard edges) ----------

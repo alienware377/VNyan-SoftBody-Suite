@@ -112,10 +112,49 @@ namespace SoftBodySuite.Field
         // timers cost nothing.
         public static volatile bool verbose;
 
+        // results of the fast-path self-checks: quiet unless the timers are on
+        public static void Check(string m) { if (verbose && !string.IsNullOrEmpty(m)) Debug.Log(m); }
+
         public static void Mark(string pass, float ms)
         {
             if (!verbose) return;
             lock (markLock) { MarkLocked(pass, ms); }
+        }
+
+        // Main-thread timing without a Stopwatch object: Stamp() is 0 while the timers are
+        // off, so the callers skip the clock reads and the rows cost nothing in normal use.
+        // Rows named "m." are the main thread's own steps; they are listed apart in the
+        // report and left out of its TOTAL (which stays the worker-side sum it always was).
+        static readonly double tickMs = 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+
+        public static long Stamp()
+        {
+            return verbose ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
+        }
+
+        // returns the time marked in ms (0 when the timers are off)
+        public static float MarkSince(string pass, long since)
+        {
+            if (since == 0L) return 0f;
+            float ms = (float)((System.Diagnostics.Stopwatch.GetTimestamp() - since) * tickMs);
+            Mark(pass, ms);
+            return ms;
+        }
+
+        // marks the time since `t` under `pass`, then moves `t` to now
+        public static float Lap(ref long t, string pass)
+        {
+            if (t == 0L) return 0f;
+            long now = System.Diagnostics.Stopwatch.GetTimestamp();
+            float ms = (float)((now - t) * tickMs);
+            Mark(pass, ms);
+            t = now;
+            return ms;
+        }
+
+        static bool IsMain(string name)
+        {
+            return name != null && name.Length > 2 && name[0] == 'm' && name[1] == '.';
         }
 
         static void MarkLocked(string pass, float ms)
@@ -152,9 +191,11 @@ namespace SoftBodySuite.Field
             if (tCount == 0) return "[SfxField] no timings recorded";
             System.Text.StringBuilder sb = new System.Text.StringBuilder(512);
             float total = 0f;
+            bool anyMain = false;
             sb.Append("[SfxField] pass timings (EMA ms / peak ms / calls)");
             for (int i = 0; i < tCount; i++)
             {
+                if (IsMain(tName[i])) { anyMain = true; continue; }
                 total += tMs[i];
                 sb.Append('\n').Append("  ").Append(tName[i]).Append(": ")
                   .Append(tMs[i].ToString("0.000")).Append(" / ")
@@ -162,6 +203,22 @@ namespace SoftBodySuite.Field
                   .Append(tHits[i]);
             }
             sb.Append('\n').Append("  TOTAL: ").Append(total.ToString("0.000")).Append(" ms");
+            if (anyMain)
+            {
+                // The field stage's steps on the main thread. m.frame is the whole stage; the
+                // others are laps in the order a frame runs them and add up to it. m.join.wait
+                // is only recorded on frames that really waited for the solve, so its call
+                // count is how many frames that was.
+                sb.Append('\n').Append("[SfxField] main thread (EMA ms / peak ms / calls)");
+                for (int i = 0; i < tCount; i++)
+                {
+                    if (!IsMain(tName[i])) continue;
+                    sb.Append('\n').Append("  ").Append(tName[i]).Append(": ")
+                      .Append(tMs[i].ToString("0.000")).Append(" / ")
+                      .Append(tPeak[i].ToString("0.000")).Append(" / ")
+                      .Append(tHits[i]);
+                }
+            }
             return sb.ToString();
         }
 

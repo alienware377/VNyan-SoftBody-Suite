@@ -25,7 +25,7 @@ namespace SoftBodySuite
     // Runs LAST in LateUpdate (order 20000) so the bake sees the final pose of the
     // frame: tracking, Pose Studio, bone physics and everything else.
     [DefaultExecutionOrder(20700)]   // FINAL stage: runs after SoftBody (20500) and Jello (20600)
-    public class SquishPlugin : MonoBehaviour, VNyanInterface.IButtonClickedHandler
+    public partial class SquishPlugin : MonoBehaviour, VNyanInterface.IButtonClickedHandler
     {
         const string BUTTON_NAME = "Soft Body Suite";
         // Every file path the plugin uses, in one place. ConfigMigrate is passed these
@@ -40,6 +40,10 @@ namespace SoftBodySuite
         // per-region `field` block and the `field` stage settings). SuiteSettings.version
         // has been written since v2; ConfigMigrate stamps this on every config it upgrades.
         public const int    CONFIG_VERSION    = 3;
+        // The release this build is, and where its releases live: the update check compares
+        // the two and shows an "Update vX" button in the window header when GitHub has newer.
+        public const string VERSION           = "v3.1.0";
+        public const string REPO              = "alienware377/VNyan-SoftBody-Suite";
 
         public GameObject windowPrefab;
         // GPU probe: assigned by SuiteBuild, so it travels inside the .vnobj as a
@@ -72,6 +76,8 @@ namespace SoftBodySuite
         bool paintMode;
         int paintBrushMode;          // 0 add, 1 subtract
         float brushRadius = 0.05f, brushStrength = 0.35f;
+        float overlayOpacityVal = 0.75f;   // what the Overlay opacity slider shows; new proxies are given it
+        bool loadFailed;                   // the last config read hit an unreadable file
         bool groupChildren = true;   // vertex-group select includes descendant bones
         bool stroking;               // LMB stroke in progress (one undo step per stroke)
 
@@ -126,8 +132,8 @@ namespace SoftBodySuite
             public SuiteRegion region;
             public Dictionary<string, float> regF = new Dictionary<string, float>();
             public Dictionary<string, bool> regB = new Dictionary<string, bool>();
-            public Dictionary<string, float> setF = new Dictionary<string, float>();
-            public Dictionary<string, bool> setB = new Dictionary<string, bool>();
+            public Dictionary<string, object> deep = new Dictionary<string, object>();   // every settings value, by path (cloth.follow.range ...)
+            public List<ClothGarment> garments;                                          // the garment list choices
             public string key; public float time;
             public string blocks;   // the region's four stage blocks (JSON): GrabFields only saw its top level
         }
@@ -156,12 +162,55 @@ namespace SoftBodySuite
             }
         }
 
+        // every plain value in the settings tree, keyed by its path. The old snapshot only saw the
+        // top level, so a Clothes or Jell-o slider left nothing to go back to.
+        static void GrabDeep(object o, string path, Dictionary<string, object> into)
+        {
+            if (o == null) return;
+            System.Reflection.FieldInfo[] fi = o.GetType().GetFields(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance);
+            for (int i = 0; i < fi.Length; i++)
+            {
+                Type ft = fi[i].FieldType;
+                string p = path.Length == 0 ? fi[i].Name : path + "." + fi[i].Name;
+                if (ft == typeof(float) || ft == typeof(bool) || ft == typeof(int) || ft.IsEnum) into[p] = fi[i].GetValue(o);
+                else if (ft.IsClass && ft != typeof(string) && !ft.IsGenericType && !ft.IsArray) GrabDeep(fi[i].GetValue(o), p, into);
+            }
+        }
+
+        // writes the snapshot back; `changed` lists the paths whose value was different
+        static void PutDeep(object o, string path, Dictionary<string, object> from, List<string> changed)
+        {
+            if (o == null) return;
+            System.Reflection.FieldInfo[] fi = o.GetType().GetFields(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance);
+            for (int i = 0; i < fi.Length; i++)
+            {
+                Type ft = fi[i].FieldType;
+                string p = path.Length == 0 ? fi[i].Name : path + "." + fi[i].Name;
+                object v;
+                if (ft == typeof(float) || ft == typeof(bool) || ft == typeof(int) || ft.IsEnum)
+                {
+                    if (from.TryGetValue(p, out v) && !object.Equals(v, fi[i].GetValue(o))) { fi[i].SetValue(o, v); changed.Add(p); }
+                }
+                else if (ft.IsClass && ft != typeof(string) && !ft.IsGenericType && !ft.IsArray) PutDeep(fi[i].GetValue(o), p, from, changed);
+            }
+        }
+
+        static List<ClothGarment> CopyGarments(List<ClothGarment> src)
+        {
+            List<ClothGarment> l = new List<ClothGarment>();
+            if (src != null)
+                for (int i = 0; i < src.Count; i++)
+                    if (src[i] != null) { ClothGarment g = new ClothGarment(); g.mesh = src[i].mesh; g.mode = src[i].mode; l.Add(g); }
+            return l;
+        }
+
         ParamSnap CaptureParams(string key)
         {
             ParamSnap s = new ParamSnap();
             s.key = key; s.time = Time.realtimeSinceStartup; s.region = selRegion;
             GrabFields(selRegion, s.regF, s.regB);
-            GrabFields(config != null ? config.settings : null, s.setF, s.setB);
+            GrabDeep(config != null ? config.settings : null, "", s.deep);
+            if (config != null && config.settings != null) s.garments = CopyGarments(config.settings.cloth.garments);
             s.blocks = BlocksJson(selRegion);
             return s;
         }
@@ -184,25 +233,35 @@ namespace SoftBodySuite
 
         void ApplyParams(ParamSnap s)
         {
-            // Rebind only when a SUITE setting actually changed: rebinding rebuilds every cage,
-            // which leaves the field inert for seconds, and a region slider never needs it.
-            Dictionary<string, float> nowF = new Dictionary<string, float>();
-            Dictionary<string, bool> nowB = new Dictionary<string, bool>();
-            GrabFields(config != null ? config.settings : null, nowF, nowB);
-            bool settingsChanged = false;
-            foreach (KeyValuePair<string, float> kv in s.setF) { float v; if (!nowF.TryGetValue(kv.Key, out v) || v != kv.Value) { settingsChanged = true; break; } }
-            if (!settingsChanged)
-                foreach (KeyValuePair<string, bool> kv in s.setB) { bool v; if (!nowB.TryGetValue(kv.Key, out v) || v != kv.Value) { settingsChanged = true; break; } }
-            PutFields(config != null ? config.settings : null, s.setF, s.setB);
+            // Rebind only when something read at bind time changed: rebinding rebuilds every cage,
+            // which leaves the field inert for seconds, and most sliders never need it.
+            SuiteSettings cur = config != null ? config.settings : null;
+            List<string> changed = new List<string>();
+            PutDeep(cur, "", s.deep, changed);
+            bool rebind = false, fieldCage = false;
+            for (int i = 0; i < changed.Count; i++)
+            {
+                string p = changed[i];
+                if (p == "jiggleStrength" || p == "jiggleSettle") continue;   // read every frame
+                if (p.IndexOf('.') < 0 || p == "jello.useRemesh" || p == "jello.cagePieces" || p == "field.cagePieces") rebind = true;
+                else if (p == "field.remeshSize" || p == "field.remeshPasses") fieldCage = true;
+            }
+            if (cur != null && s.garments != null)
+            {
+                cur.cloth.garments = CopyGarments(s.garments);
+                JelloProxy.NudgeFollow(null);
+            }
             if (s.region != null && RegionLive(s.region))
             {
                 PutFields(s.region, s.regF, s.regB);
                 if (!string.IsNullOrEmpty(s.blocks)) RestoreBlocks(s.region, s.blocks);
+                s.region.Sync();
             }
-            suppress = true;
             PushRegionToUI();
-            suppress = false;
-            if (settingsChanged) Rebind();
+            PushSettingsToUI();
+            RefreshSectionTicks();
+            if (rebind) Rebind();
+            else if (fieldCage) QueueFieldCageRebuild();
             SaveConfig();
         }
 
@@ -252,6 +311,7 @@ namespace SoftBodySuite
 
         void AfterWeightEdit(SuiteRegion r)
         {
+            if (r != null) r.Sync();   // a group pick hands the region a new bone list
             if (selProxy != null)
             {
                 selProxy.RebuildSims(boundAvatar, boundAnimator);
@@ -263,6 +323,8 @@ namespace SoftBodySuite
 
         void Update()
         {
+            // the heading lights follow the sliders while the window is open
+            if (window != null && window.activeInHierarchy && (lightT += Time.unscaledDeltaTime) > 0.2f) { lightT = 0f; RefreshSectionTicks(); }
             // tooltip auto-close: 5 s after the cursor leaves the bubble
             if (tipBubble != null)
             {
@@ -318,6 +380,7 @@ namespace SoftBodySuite
 
             // Ctrl+Z / Ctrl+Shift+Z while the window is open
             if (window == null || !window.activeSelf) return;
+            CageWatch();
             bool ctrl = Input.GetKey(KeyCode.LeftControl) || Input.GetKey(KeyCode.RightControl);
             if (ctrl && Input.GetKeyDown(KeyCode.Z))
             {
@@ -373,6 +436,10 @@ namespace SoftBodySuite
             savePath = Path.Combine(Application.persistentDataPath, CONFIG_FILE);
             LoadConfig();
             SetupWindow();
+            // one GitHub release check per start (cached for 6 h, quiet when offline); it runs
+            // on this plugin object, so it does not wait for the window to be opened
+            if (windowRt != null)
+                PluginChrome.CheckForUpdate(this, windowRt, REPO, VERSION, "[SfxField] ", null, badgeInset, OnUpdateBadge);
             Debug.Log("[Squish] initialized. Config: " + configPath);
         }
 
@@ -401,6 +468,7 @@ namespace SoftBodySuite
             { string fz, ex, hw; PresetStore.Identify(av, out fz, out ex, out hw);
               Debug.Log("[SoftBody] avatar identified as '" + ex + "' (" + hw + ", key '" + fz + "')"); }
             Rebind();
+            RefreshGarmentUi();   // the list is built from this avatar's meshes
             Debug.Log("[Squish] bound to avatar '" + av.name + "'");
         }
 
@@ -489,7 +557,7 @@ namespace SoftBodySuite
             if (name.Length == 0) name = SelectedPresetName();
             if (string.IsNullOrEmpty(name)) { SetStatus("type a preset name first"); return; }
             presets.presets[name] = PresetStore.Clone(config);
-            PresetStore.Save(presetPath, presets);
+            if (!PresetStore.Save(presetPath, presets)) { SetStatus("could not write the preset file, '" + name + "' is not saved"); return; }
             RefreshPresetList(name);
             SetStatus("preset '" + name + "' saved");
         }
@@ -532,6 +600,7 @@ namespace SoftBodySuite
             }
 
             config = PresetStore.Clone(src);
+            pUndo.Clear(); pRedo.Clear();   // their regions and settings belonged to the config that was just replaced
 
             // BEFORE Sync(): a kept FieldRegion still points at the OLD region's paint
             // arrays, and Sync is what re-wires every stage block to the region it now
@@ -656,12 +725,14 @@ namespace SoftBodySuite
         // ---- PERF PROBE: where the frame actually goes, every 4 s ----
         readonly System.Diagnostics.Stopwatch perfSw = new System.Diagnostics.Stopwatch();
         float perfJel, perfFld, perfClo, perfT; int perfFrames;
+        int jobsWob, jobsJel, jobsClo;   // wide loops started per stage (main thread side)
         // wobble, squish and the whole plugin were not in the probe at all, so the
         // biggest unknowns were the ones nobody could see. "slow" counts frames that
         // missed a 60 fps cap (over 17.5 ms), "worst" is the longest frame in the window.
         readonly System.Diagnostics.Stopwatch perfAllSw = new System.Diagnostics.Stopwatch();
         float perfWob, perfSq, perfAll, perfWorst; int perfSlow, perfGc0 = -1;
         double perfDispatchUs = -1;
+        bool passTestDone;
         float pkAll, pkWob, pkJel, pkFld, pkClo; int perfSlowOurs;
         float fWob, fJel, fFld, fClo;   // this frame's stage times
         // ---- LOOK PROBE: how much the body really moves, so a cheaper setting can be
@@ -669,6 +740,7 @@ namespace SoftBodySuite
         // (about 1000 on a 38k body), so it costs microseconds. Offset = wobble + jell-o.
         const int LOOK_STRIDE = 37;
         Vector3[] lookPrev; bool lookPrevValid;
+        bool lookWin;   // the probe ran in this perf window (it is off while the perf line is)
         double lookSum, lookSpeed2; float lookMax, lookWobMax; int lookN, lookNv;
         void LookSample(Vector3[] a, Vector3[] b, float dt)
         {
@@ -737,27 +809,51 @@ namespace SoftBodySuite
                 + " fld=" + pkFld.ToString("0.0") + " clo=" + pkClo.ToString("0.0") + "] slowOurs=" + perfSlowOurs
                 + " bindMax=" + SoftBodySuite.Jello.MeshProxy.bindMaxMs.ToString("0.0") + "ms"
                 + " pool=" + (SoftBodySuite.Field.ParallelLoop.PoolCalls / f).ToString("0.0")
+                + " guard[helpers=" + SoftBodySuite.Field.LoopPool.Active + " stalls=" + SoftBodySuite.Field.LoopPool.Stalls + "/" + SoftBodySuite.Field.LoopPool.BigStalls
+                + " drops=" + SoftBodySuite.Field.LoopPool.Drops + " raises=" + SoftBodySuite.Field.LoopPool.Raises + "] jelloSolve[here=" + SoftBodySuite.Jello.MeshProxy.solveRanHere + " startMax=" + SoftBodySuite.Jello.MeshProxy.solveStartMaxMs.ToString("0.0") + "ms]"
                 + " par=" + (SoftBodySuite.Field.ParallelLoop.ParCalls / f).ToString("0.0")
                 + "/" + (SoftBodySuite.Field.ParallelLoop.SerialCalls / f).ToString("0.0")
+                + " jobs[wob=" + (jobsWob / f).ToString("0.0") + " jel+fld=" + (jobsJel / f).ToString("0.0") + " clo=" + (jobsClo / f).ToString("0.0") + "]"
                 + (perfDispatchUs >= 0 ? " dispatch=" + perfDispatchUs.ToString("0.0") + "us" : "")
-                + "\n[Look] moving=" + (lookN / f).ToString("0.0")
-                + " mean=" + (lookN > 0 ? lookSum / lookN * 1000.0 : 0.0).ToString("0.000") + "mm"
-                + " max=" + (lookMax * 1000f).ToString("0.00") + "mm"
-                + " speed=" + (lookNv > 0 ? System.Math.Sqrt(lookSpeed2 / lookNv) * 1000.0 : 0.0).ToString("0.0") + "mm/s"
-                + " wobbleMax=" + (Mathf.Sqrt(lookWobMax) * 1000f).ToString("0.000") + "mm"
+                + (lookWin
+                    ? "\n[Look] moving=" + (lookN / f).ToString("0.0")
+                    + " mean=" + (lookN > 0 ? lookSum / lookN * 1000.0 : 0.0).ToString("0.000") + "mm"
+                    + " max=" + (lookMax * 1000f).ToString("0.00") + "mm"
+                    + " speed=" + (lookNv > 0 ? System.Math.Sqrt(lookSpeed2 / lookNv) * 1000.0 : 0.0).ToString("0.0") + "mm/s"
+                    + " wobbleMax=" + (Mathf.Sqrt(lookWobMax) * 1000f).ToString("0.000") + "mm"
+                    : "\n[Look] no samples this window (the probe starts with the perf line)")
                 + "\n" + SoftBodySuite.Field.FieldDiag.Report());
             lookSum = lookSpeed2 = 0.0; lookMax = lookWobMax = 0f; lookN = lookNv = 0;
+            lookWin = false;
             perfGc0 = gc;
             // measured once, a minute in (pool warm, avatar loaded): the floor every
             // parallel loop pays before doing any work
             if (perfDispatchUs < 0 && Time.realtimeSinceStartup > 60f && SoftBodySuite.Field.FieldDiag.verbose)
                 perfDispatchUs = SoftBodySuite.Field.ParallelLoop.MeasureDispatchUs(200);
+            // once per session: a multi-pass hand-off must give exactly the pass-by-pass result
+            if (!passTestDone && Time.realtimeSinceStartup > 45f)
+            {
+                passTestDone = true;
+                int bad = SoftBodySuite.Field.ParallelLoop.SelfTestPasses(50);
+                if (bad > 0)
+                {
+                    SoftBodySuite.Field.ParallelLoop.PassJobs = false;
+                    Debug.LogWarning("[SoftBody] multi-pass self-check: " + bad + " of 50 runs differed, multi-pass hand-offs switched off");
+                }
+                else if (SoftBodySuite.Field.FieldDiag.verbose) Debug.Log("[SoftBody] multi-pass self-check: 50 of 50 identical");
+            }
             System.Threading.Interlocked.Exchange(ref SoftBodySuite.Field.ParallelLoop.ParCalls, 0);
             System.Threading.Interlocked.Exchange(ref SoftBodySuite.Field.ParallelLoop.SerialCalls, 0);
             System.Threading.Interlocked.Exchange(ref SoftBodySuite.Field.ParallelLoop.PoolCalls, 0);
+            System.Threading.Interlocked.Exchange(ref SoftBodySuite.Field.LoopPool.Stalls, 0);
+            System.Threading.Interlocked.Exchange(ref SoftBodySuite.Field.LoopPool.BigStalls, 0);
+            System.Threading.Interlocked.Exchange(ref SoftBodySuite.Field.LoopPool.Drops, 0);
+            System.Threading.Interlocked.Exchange(ref SoftBodySuite.Field.LoopPool.Raises, 0);
+            SoftBodySuite.Jello.MeshProxy.solveRanHere = 0; SoftBodySuite.Jello.MeshProxy.solveStartMaxMs = 0f;
             SoftBodySuite.Jello.MeshProxy.bindMaxMs = 0f;
             pkAll = pkWob = pkJel = pkFld = pkClo = 0f; perfSlowOurs = 0;
             perfJel = perfFld = perfClo = perfT = perfWob = perfSq = perfAll = perfWorst = 0f;
+            jobsWob = jobsJel = jobsClo = 0;
             perfFrames = 0; perfSlow = 0;
         }
 
@@ -774,14 +870,15 @@ namespace SoftBodySuite
             selProxy = null;
         }
 
-        void Rebind()
+        // WHICH STAGES ARE ACTUALLY LIVE, printed every time the binding changes.
+        //
+        // The config file is NOT the answer to this question. A preset auto-load runs
+        // after the file is read and restores the PRESET's stage toggles, so a file that
+        // says "all four off" can be a session with all four on - which is exactly how a
+        // measurement of "the field stage alone" was taken with Wobble, Jell-o, Squish
+        // and Clothes all running underneath it. Read this line, not the JSON.
+        void LogStagesLive()
         {
-            // Which stages are actually live, printed every time the binding changes.
-            //
-            // The config file does not answer this question. A preset auto-load runs
-            // after the file is read and restores the preset's stage toggles, so a file that
-            // says "all four off" can be a session with all four on. This log line is the
-            // reliable record of what is running.
             if (config != null && config.settings != null)
             {
                 SuiteSettings ss = config.settings;
@@ -790,6 +887,76 @@ namespace SoftBodySuite
                     + " field=" + ss.field.enabled + " cloth=" + ss.cloth.enabled
                     + "  (master=" + ss.enabled + ")");
             }
+        }
+
+        // The field proxy of mesh i as it is NOW. The clothes callbacks below look it up each
+        // call instead of holding one, because switching the Field stage swaps the proxy.
+        FieldProxy FieldAt(int i)
+        {
+            return (i >= 0 && i < fldProxies.Count) ? fldProxies[i] : null;
+        }
+
+        // Switching ONLY the Field stage does not need a rebind. Everything the other stages and
+        // the clothes know about it is read per frame (which array is the finished body, whether
+        // the field passed the body through, which mesh is drawn), so only the field's own proxy
+        // is dropped and, when the stage is on, built again from scratch: the same thing a
+        // rebind did for it, without re-binding every garment. Returns false when there is
+        // nothing safe to switch (the caller then rebinds as before).
+        bool SwitchFieldStage(SuiteSettings st)
+        {
+            int n = proxies.Count;
+            if (n == 0 || boundAvatar == null || wobProxies.Count != n || jelProxies.Count != n || fldProxies.Count != n)
+                return false;
+            for (int i = 0; i < n; i++)
+                if (!wobProxies[i].Alive || !jelProxies[i].Alive || !proxies[i].Alive) return false;
+            bool on = st.field.enabled;
+            try
+            {
+                System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
+                LogStagesLive();
+                FieldProxy.settingsRef = config.settings;
+                FieldProxy.configRef = config;
+                SoftBodySuite.Field.FieldDiag.identityWatch = config.settings != null && config.settings.field.diagIdentityWatch;
+                int changed = 0;
+                for (int i = 0; i < n; i++)
+                {
+                    FieldProxy old = fldProxies[i];
+                    if (old != null && old.Alive == on) continue;   // already as wanted (a rebind just ran)
+                    MeshProxy sp = proxies[i];
+                    // the other stages still own this mesh: its skinned original stays hidden
+                    if (old != null) old.Detach(true);
+                    FieldProxy fp = new FieldProxy();
+                    // in the list before Attach: if Attach throws, the rebind that follows
+                    // detaches it with the rest instead of leaving a half-made copy on screen
+                    fldProxies[i] = fp;
+                    if (on)
+                    {
+                        fp.Attach(sp.smr, sp.cfg, boundAvatar, boundAnimator);
+                        fp.SetVisible(false);   // shown by the frame loop after its first publish
+                    }
+                    // the squish stage's skin guard binds against the finished body, which has
+                    // just changed hands: bind it again, as a new proxy would
+                    sp.ClipGuardInvalidate();
+                    // exactly one proxy on screen, also on a frame that ends before the loop below
+                    jelProxies[i].SetVisible(!st.squish.enabled && !on);
+                    sp.SetVisible(st.squish.enabled && !on);
+                    changed++;
+                }
+                Debug.Log("[SfxField] field stage " + (on ? "on" : "off") + ": " + changed + " of " + n
+                    + " mesh(es) switched without a rebind in " + sw.Elapsed.TotalMilliseconds.ToString("0.0") + " ms");
+                return true;
+            }
+            catch (Exception e)
+            {
+                Debug.LogWarning("[SfxField] switching the field stage failed, rebinding instead: " + e.Message);
+                return false;
+            }
+        }
+
+        void Rebind()
+        {
+            LogStagesLive();
+            if (config != null) config.Sync();   // new regions and the multi-mesh apply start wired
             DetachAll();
             lookPrevValid = false;   // a new binding is not a continuation of the old motion
             JelloProxy.directChain = true;
@@ -827,11 +994,13 @@ namespace SoftBodySuite
                 // Constructed either way so fldProxies stays index-aligned with proxies,
                 // but only ATTACHED when the stage is on: Attach kicks off a cage remesh
                 // per mesh, and an off stage must cost nothing. Toggling the stage flips a
-                // bit in `flags` above, which forces a Rebind, so this is never stale.
+                // bit in `flags` below, and SwitchFieldStage swaps this proxy for a new one,
+                // so it is never stale (the callbacks below look it up by index).
                 FieldProxy fp = new FieldProxy();
                 if (config.settings != null && config.settings.field.enabled)
                     fp.Attach(target, sm, boundAvatar, boundAnimator);
                 fldProxies.Add(fp);
+                int fi = fldProxies.Count - 1;
                 // Clothes follow the FINISHED body, but only ask the squish stage for it
                 // while that stage is actually running. Switched off, its verts are last
                 // frame's leftovers, and the clothes were being dragged onto them.
@@ -843,7 +1012,7 @@ namespace SoftBodySuite
                 {
                     SuiteSettings fs = config.settings;
                     if (fs == null) return null;
-                    if (fs.field.enabled) return fp.OutVerts;
+                    if (fs.field.enabled) { FieldProxy cf = FieldAt(fi); return cf != null ? cf.OutVerts : null; }
                     if (fs.squish.enabled) return p.OutVerts;
                     return null;
                 };
@@ -852,7 +1021,9 @@ namespace SoftBodySuite
                 jp.finalIsOwnOutput = delegate ()
                 {
                     SuiteSettings fs = config.settings;
-                    return fs != null && fs.field.enabled && !fs.squish.enabled && fp.passThrough;
+                    if (fs == null || !fs.field.enabled || fs.squish.enabled) return false;
+                    FieldProxy cf = FieldAt(fi);
+                    return cf != null && cf.passThrough;
                 };
                 // NOTE: do NOT feed wobble's displacement in here. The cage re-samples the
                 // body every frame, so wobble is already in the surface the clothes wrap
@@ -866,8 +1037,20 @@ namespace SoftBodySuite
             if (selProxy == null && proxies.Count > 0) { selProxy = proxies[0]; selMesh = selProxy.cfg; }
             if (selMesh != null && (selRegion == null || !selMesh.regions.Contains(selRegion)))
                 selRegion = selMesh.regions.Count > 0 ? selMesh.regions[0] : null;
-            if (selProxy != null && selProxy.overlayOn) selProxy.RefreshOverlayColors(selRegion);
+            ApplyOverlayToSel();
             ApplyNativeOverride();
+        }
+
+        // The Show overlay tick belongs to the window, not to one proxy: a new proxy (after a rebind or a
+        // mesh change) has to pick it up, with the opacity the slider shows.
+        void ApplyOverlayToSel()
+        {
+            for (int i = 0; i < proxies.Count; i++)
+                if (proxies[i] != selProxy && proxies[i].overlayOn) proxies[i].SetOverlay(false);
+            if (selProxy == null) return;
+            bool want = overlayToggle != null && overlayToggle.isOn;
+            if (want != selProxy.overlayOn) selProxy.SetOverlay(want);
+            if (selProxy.overlayOn) { selProxy.SetOverlayOpacity(overlayOpacityVal); selProxy.RefreshOverlayColors(selRegion); }
         }
 
         static bool FollowDiagFileOn()
@@ -895,8 +1078,24 @@ namespace SoftBodySuite
             if (Time.unscaledDeltaTime > 0.0175f && lastAll > 8f) perfSlowOurs++;
             lastAll = all;
             PerfTick();
+            if (++poolCheckTick >= 600) PoolCheck();
         }
         float lastAll;   // the plugin's time LAST frame (a long frame shows up as the next dt)
+
+        // Every 600 frames (the first 8 times a session) the loop pool runs a few small jobs
+        // and they must match the plain loops value for value. Starts 300 frames in, half a
+        // period away from the field's own checks.
+        int poolCheckTick = 300, poolChecks;
+        void PoolCheck()
+        {
+            poolCheckTick = 0;
+            if (poolChecks >= 8) return;
+            poolChecks++;
+            int total; float largest;
+            int bad = SoftBodySuite.Field.ParallelLoop.CheckPool(out total, out largest);
+            SoftBodySuite.Field.FieldDiag.Check("[SoftBody] pass2 check 'loop pool': " + bad + " of " + total
+                + " differ (largest " + largest.ToString("G6", System.Globalization.CultureInfo.InvariantCulture) + " m)");
+        }
 
         void LateUpdateBody()
         {
@@ -905,6 +1104,7 @@ namespace SoftBodySuite
             if (config.settings == null || !config.settings.enabled)
             {
                 if (proxies.Count > 0) DetachAll();   // never leave a frozen copy behind
+                if (nativeDisabled.Count > 0) RestoreNative();   // and give the spring bones back
                 return;
             }
 
@@ -919,7 +1119,14 @@ namespace SoftBodySuite
                       | (st.squish.enabled ? 4 : 0) | (st.cloth.enabled ? 8 : 0)
                       | (st.cloth.follow.enabled ? 16 : 0) | (st.cloth.guard.enabled ? 32 : 0)
                       | (st.field.enabled ? 64 : 0);
-            if (flags != lastStageFlags) { lastStageFlags = flags; Rebind(); return; }
+            if (flags != lastStageFlags)
+            {
+                // Only the Field switch moved: swap just its proxies and carry on this frame.
+                // Any other change (or nothing bound yet) rebinds everything, as it always did.
+                bool fieldOnly = lastStageFlags >= 0 && ((flags ^ lastStageFlags) & ~64) == 0;
+                lastStageFlags = flags;
+                if (!(fieldOnly && SwitchFieldStage(st))) { Rebind(); return; }
+            }
 
             if (!st.wobble.enabled && !st.jello.enabled && !st.squish.enabled && !st.field.enabled)
             {
@@ -939,8 +1146,8 @@ namespace SoftBodySuite
             MeshProxy.asyncSim = st.squish.asyncSim;
             FieldProxy.halfRate = st.field.halfRate;
             FieldProxy.halfRateLerp = st.field.halfRateLerp;
-            // FieldProxy forces this false internally until the capture/solve split is
-            // measured; assign it anyway so turning it on later is one line, not a hunt.
+            // the field stage runs its solve on a worker thread when this is on (it falls back
+            // to the plain path by itself if the worker fails)
             FieldProxy.asyncSim = st.field.asyncSim;
 
             float dtW = Mathf.Min(Time.deltaTime, st.wobble.maxDeltaTime);
@@ -956,10 +1163,14 @@ namespace SoftBodySuite
                 JelloProxy jp = jelProxies[i];
                 MeshProxy sp = proxies[i];
                 FieldProxy fp = fldProxies[i];
+                // a scale change after attach has to reach every proxy, stage on or off:
+                // squish's also serves painting, the overlay and the clip guard
+                wp.SyncScale(); jp.SyncScale(); sp.SyncScale(); fp.SyncScale();
 
                 // Each stage hands its verts to the next one that is switched on; the last
                 // one running is the only one on screen.
                 Vector3[] v = null, nrm = null;
+                int jobs0 = SoftBodySuite.Field.ParallelLoop.ParCalls;
                 if (st.wobble.enabled)
                 {
                     perfSw.Reset(); perfSw.Start();
@@ -973,6 +1184,7 @@ namespace SoftBodySuite
                 // from here, and they need a body that is up to date this frame.
                 jp.upVerts = v; jp.upNormals = nrm;
                 jp.upDisp = st.wobble.enabled ? wp.Disp : null;   // lets it attach clothes un-wobbled
+                int jobs1 = SoftBodySuite.Field.ParallelLoop.ParCalls;
                 perfSw.Reset(); perfSw.Start();
                 jp.Frame(dtJ, Mathf.Clamp(st.jello.substeps, 1, 8), Vector3.down, st.jello.enabled);
                 fJel += (float)perfSw.Elapsed.TotalMilliseconds;
@@ -996,6 +1208,15 @@ namespace SoftBodySuite
                     perfFld += (float)perfSw.Elapsed.TotalMilliseconds;
                 }
 
+                // the sharpness view reads the finished body, so it goes after the last stage
+                if (sharpOn)
+                {
+                    Vector3[] sv = v, sn = nrm;
+                    if (st.field.enabled && fp.Alive) { sv = fp.OutVerts; sn = fp.OutNormals; }
+                    if (!jp.SharpOn) jp.SetSharp(true);
+                    jp.SharpFrame(sv, sn);
+                }
+
                 // Exactly ONE of these is on screen. Get it wrong and you get two
                 // overlapping copies of the body, which is how this class of bug always
                 // shows up first.
@@ -1009,11 +1230,14 @@ namespace SoftBodySuite
                 // guard tuck any remaining poke-through back inside them.
                 // when the pass cannot run the garments must be handed back, or they
                 // freeze at whatever shape we last drove them to
+                int jobs2 = SoftBodySuite.Field.ParallelLoop.ParCalls;
                 perfSw.Reset(); perfSw.Start();
                 if (st.cloth.enabled && st.cloth.follow.enabled) jp.LateFollowUpdate();
                 else jp.ReleaseFollowers();
                 fClo += (float)perfSw.Elapsed.TotalMilliseconds;
                 perfClo += (float)perfSw.Elapsed.TotalMilliseconds;
+                int jobs3 = SoftBodySuite.Field.ParallelLoop.ParCalls;
+                jobsWob += jobs1 - jobs0; jobsJel += jobs2 - jobs1; jobsClo += jobs3 - jobs2;
                 // The guard moves the BODY back inside the clothes, and it only knows how
                 // to move the squish stage's copy. With the field on, that copy is hidden
                 // and one stage out of date, so running it would poke a mesh nobody can
@@ -1029,9 +1253,21 @@ namespace SoftBodySuite
                         + "which the field then replaces. Turn the field stage off to use it.");
                 }
 
+                // the clothes have read the body: the field's pass-through check can compare now
+                if (st.field.enabled) fp.PassCheckEnd();
+
                 // fp is deliberately unattached while the stage is off; only a field
                 // proxy that was SUPPOSED to be alive counts as a dead one.
-                if (i == 0) LookSample(st.wobble.enabled ? wp.Disp : null, st.jello.enabled ? jp.Disp : null, Time.deltaTime);
+                if (i == 0)
+                {
+                    // the look probe only feeds the perf line, so it only runs while that prints
+                    if (SoftBodySuite.Field.FieldDiag.verbose)
+                    {
+                        lookWin = true;
+                        LookSample(st.wobble.enabled ? wp.Disp : null, st.jello.enabled ? jp.Disp : null, Time.deltaTime);
+                    }
+                    else lookPrevValid = false;   // no stale speed sample when it comes back on
+                }
                 if (!sp.Alive || !jp.Alive || !wp.Alive) anyDead = true;
                 if (st.field.enabled && !fp.Alive) anyDead = true;
             }
@@ -1040,6 +1276,8 @@ namespace SoftBodySuite
             HandlePainting();
             HandleRipplePick();
             RunQueuedStageRebuild();
+            RunQueuedFieldCage();
+            RunQueuedJelloCage();
         }
 
         // ==================== ripple start points ====================
@@ -1108,7 +1346,9 @@ namespace SoftBodySuite
         {
             if (!stroking) return;
             stroking = false;
-            // stroke finished: apply the new weights to the live sim
+            // stroke finished: apply the new weights to the live sim. A region added this
+            // session has stage blocks that do not point at its paint yet.
+            if (selRegion != null) selRegion.Sync();
             if (selProxy != null) selProxy.RebuildSims(boundAvatar, boundAnimator);
             QueueStageRebuild(selProxy);
         }
@@ -1127,6 +1367,27 @@ namespace SoftBodySuite
             stageRebuildAt = Time.realtimeSinceStartup + 0.8f;
         }
 
+        // Cage edge length and Remesh passes only matter when the cage is built, so a change
+        // starts a new build once the slider has rested for 0.7 s. The build runs on a worker
+        // thread; the jell-o stage pauses until it is done and the old shape is dropped then.
+        float jelCageAt = -1f;
+
+        void QueueJelloCage()
+        {
+            jelCageAt = Time.realtimeSinceStartup + 0.7f;
+        }
+
+        void RunQueuedJelloCage()
+        {
+            if (jelCageAt < 0f || Time.realtimeSinceStartup < jelCageAt) return;
+            jelCageAt = -1f;
+            if (config == null || config.settings == null || config.settings.jello.useRemesh <= 0.5f) return;
+            int n = 0;
+            for (int i = 0; i < jelProxies.Count; i++)
+                if (jelProxies[i] != null && jelProxies[i].Alive) { jelProxies[i].RebuildSims(boundAvatar, boundAnimator); n++; }
+            if (n > 0) SetStatus("rebuilding the jell-o cage with the new size (a few seconds, the game keeps running)");
+        }
+
         void RunQueuedStageRebuild()
         {
             if (stageRebuildAt < 0f || Time.realtimeSinceStartup < stageRebuildAt) return;
@@ -1140,6 +1401,21 @@ namespace SoftBodySuite
             if (i < fldProxies.Count && fldProxies[i] != null && fldProxies[i].Alive) fldProxies[i].RebuildSims(boundAvatar, boundAnimator);
             Debug.Log("[SfxField] paint changed: rebuilt the wobble, jell-o and field stages for '"
                 + (i < proxies.Count && proxies[i] != null && proxies[i].cfg != null ? proxies[i].cfg.mesh : "?") + "'");
+        }
+
+        // The cage edge and the number of remesh passes are only read when a cage is built, so a slider
+        // move rebuilds the field cages once it has been still for a second.
+        float fieldCageAt = -1f;
+        void QueueFieldCageRebuild() { fieldCageAt = Time.realtimeSinceStartup + 1f; }
+
+        void RunQueuedFieldCage()
+        {
+            if (fieldCageAt < 0f || Time.realtimeSinceStartup < fieldCageAt) return;
+            fieldCageAt = -1f;
+            int n = 0;
+            for (int i = 0; i < fldProxies.Count; i++)
+                if (fldProxies[i] != null && fldProxies[i].Alive) { fldProxies[i].RebuildSims(boundAvatar, boundAnimator); n++; }
+            if (n > 0) SetStatus("field cage rebuilt with the new settings");
         }
 
         // ==================== window ====================
@@ -1163,6 +1439,7 @@ namespace SoftBodySuite
             {
                 if (suppress || selRegion == null) return;
                 selRegion.refBone = (i <= 0 || i >= refBoneOptions.Count) ? "" : refBoneOptions[i];
+                selRegion.Sync();
                 RebindSel();
             });
             colBoneInput = FindControl<InputField>("Input_ColBone");
@@ -1175,7 +1452,7 @@ namespace SoftBodySuite
             gravityPoseToggle = FindControl<Toggle>("Toggle_GravityPose");
 
             HookToggle(enabledToggle, v => { if (config.settings != null) config.settings.enabled = v;
-                if (!v) DetachAll(); else Rebind();
+                if (!v) { DetachAll(); RestoreNative(); } else Rebind();   // off also gives the spring bones back
                 SaveConfig(); });   // OFF must fully detach (frozen-copy bug); state persists across restarts
             if (enabledToggle != null && config.settings != null)
             { suppress = true; enabledToggle.isOn = config.settings.enabled; suppress = false; }
@@ -1187,79 +1464,33 @@ namespace SoftBodySuite
             paintMode = false;
             FixDropdown(meshDropdown); FixDropdown(regionDropdown); FixDropdown(groupDropdown);
             FixDropdown(colliderDropdown); FixDropdown(colMeshDropdown); FixDropdown(refBoneDropdown);
-            AddTooltips(new Dictionary<string, string>
+            AddTooltips(SuiteTips.All());
+            HookToggle(regionEnabledToggle, v =>
             {
-                { "Toggle_Enabled", "Master switch. Off fully detaches the plugin from the avatar (original mesh shows again). State is saved." },
-                { "Dropdown_Mesh", "Which skinned mesh to work on. Enable squish on it below, then paint a region." },
-                { "Button_EnableMesh", "Start simulating this mesh (creates its proxy copy)." },
-                { "Button_DisableMesh", "Stop simulating this mesh and restore the original." },
-                { "Dropdown_Region", "A region = a named set of painted vertices with its own squish settings. Pick which one to edit." },
-                { "Button_AddRegion", "Create a new empty region on this mesh." },
-                { "Button_RemoveRegion", "Delete the selected region and its paint." },
-                { "Toggle_RegionEnabled", "Temporarily turn this region's simulation on/off without deleting it." },
-                { "Input_RegionName", "Rename the region." },
-                { "Toggle_Paint", "Paint weights with the left mouse button directly on the avatar." },
-                { "Toggle_Overlay", "Show the paint as colors on the model: blue = 0, red = 1." },
-                { "Button_PaintAdd", "Brush adds weight." },
-                { "Button_PaintSub", "Brush erases weight." },
-                { "Button_Undo", "Undo the last paint stroke (Ctrl+Z)." },
-                { "Button_Redo", "Redo (Ctrl+Shift+Z)." },
-                { "Button_BlurWeights", "Smooth the painted weights. This softens hard paint edges (fewer artifacts at region borders)." },
-                { "Slider_radius", "Brush size in meters." },
-                { "Slider_strength", "How much weight each stroke adds/removes." },
-                { "Slider_overlayop", "Overlay transparency." },
-                { "Toggle_GroupChildren", "When picking vertex groups, also include every child bone down that branch of the rig." },
-                { "Slider_groupthr", "Minimum skin weight for a vertex to be selected by vertex-group picking." },
-                { "Button_PickGroups", "Select region vertices from the mesh's bone weight groups (multi-select checkbox list)." },
-                { "Button_ClearWeights", "Erase ALL paint in this region." },
-                { "Button_ApplyMulti", "Copy region(s) onto other meshes: Auto (same bones as the painted area), bone group, or surface projection, with radius / bone-cutoff options and a copy-ALL-regions switch." },
-                { "Slider_squish", "How strongly the skin dents under a collider. The soft, aesthetic layer." },
-                { "Slider_squishdepth", "Maximum dent depth in meters. 0 = automatic from region size." },
-                { "Slider_bulge", "Volume pushed sideways around the contact: the flesh 'flows' out around fingers/arms." },
-                { "Slider_selfsquish", "Squish when this region presses into ANOTHER region (breasts pressing together)." },
-                { "Slider_maxdent", "Penetration limiter: dent depth (m) where the flesh 'gives way'. Deeper presses stop denting and instead move the whole breast (see the two Evacuate sliders). This is the anti-swallow control." },
-                { "Slider_evacbone", "Past the limit, TRANSLATE the region's own driver bones (auto-detected, e.g. breast bones) away from the press. Only the top bone of each chain moves: nested bones ride along, so messy rigs can't fight." },
-                { "Slider_evacall", "Evacuate ALL bones: nested/child driver bones ALSO translate individually (on top of the parent's shift), each pushed by the contact demand measured around ITS OWN spot, for finer, deeper local evacuation. Multiplier on the bone-evac strength. 0 = classic topmost-only." },
-                { "Slider_evacblob", "Past the limit, shift + squash the whole painted blob away from the press (water-balloon style). Works even when the region has no dedicated bones." },
-                { "Input_ColBone", "Bone name for a simple sphere/capsule collider (e.g. LeftHand)." },
-                { "Input_ColRadius", "Collider radius / skin gap in meters. For mesh colliders this is how far the skin stays above the surface." },
-                { "Dropdown_ColMesh", "Mesh to auto-generate colliders from. '(all meshes)' covers every skinned mesh at once. Only arm/hand bones get capsules." },
-                { "Button_AddCollider", "Add the bone collider picked on the left." },
-                { "Button_AddMeshCol", "Add auto-generated arm/hand capsules from the mesh picked above. Press F10 to see them." },
-                { "Dropdown_Collider", "All colliders on this region." },
-                { "Button_RemoveCollider", "Remove the collider selected in the list." },
-                { "Dropdown_ColBonePick", "Pick a bone from the avatar for a manual sphere collider (no typing needed)." },
-                { "Button_ShowCol", "Toggle translucent capsules showing every ACTIVE collider (same as F10). The colliders made here are used by all three stages." },
-                { "Toggle_clipguard", "OPTIONAL, and it reshapes the BODY: flesh is tucked inside the clothes covering it. Prefer 'Keep clothes off the skin' above, which fixes clipping by moving the CLOTHES instead and leaves your body silhouette untouched. Only use this for garments that aren't moved onto the body.\n\nOriginal note: anti-clip guarantee. Runs at the very end of the pipeline, on the body that actually renders: every painted vertex is bound to the clothes covering it and is held INSIDE that cloth. Works no matter how well the clothes track the body: nothing can poke through. Prefers a garment's deformed (soft-body driven) shape when one exists." },
-                { "Toggle_skinguard", "The last clothes pass. Any part of a garment near the skin, followed or not, is pushed back OUT of the body you actually see this frame, with a soft bulge around each push. Only where the body was moved by the jiggle; everywhere else the clothes are left exactly as they were. Rigid floating parts (bows) are skipped." },
-                { "Slider_sggap", "How close the cloth may come to the skin, in metres. Cloth that sat closer than this when it was fitted keeps its own smaller gap, so a tight top is never puffed up. Raise a little if you still see skin graze through." },
-                { "Slider_sgreach", "Only cloth within this distance of the skin is watched, in metres. Raise it for loose garments; lower it if parts far from the body get nudged. Changing it refits the clothes." },
-                { "Slider_sgsoft", "How far each push spreads. 1 = a 30 mm push fades out over 30 mm of cloth around it. Higher = a broader, softer bulge; lower = only the cloth right over the flesh moves." },
-                { "Slider_sgstr", "How much of the push is applied. 1 = skin never shows through; lower lets some through, if the full push looks too stiff." },
-                { "Slider_jigstrength", "How BIG all the soft-body jiggle is, every stage at once (wobble, jell-o, squish, field) and the clothes riding it. 1 = your tuned look; 0.5 = the same motion at half the size. It only scales the result, so the timing and the shape of the movement stay exactly the same." },
-                { "Slider_jigsettle", "How LONG all the soft-body jiggle keeps going after a movement, every stage at once. 1 = your tuned look; 0.5 = every bounce, wobble, sway and ripple dies down in about half the time. The speed of each wobble stays the same; only how quickly it fades changes." },
-                { "Slider_sgsunk", "For models whose clothes already dip INTO the skin in places (often under and between the breasts). Cloth sunk in by up to this much, in metres, is watched too and lifted to just above the skin, even while nothing moves. 0 = leave the model's own clipping alone. Raise slowly: too high can catch a sleeve or strap that really sits behind the body. Changing it refits the clothes." },
-                { "Slider_clipclear", "EXTRA margin (m) beyond the fit measured when the guard bound. 0 preserves the exact rest relationship (nothing moves while idle) and only holds the flesh back when a sim pushes it toward the cloth. Raise a millimetre or two if you still see the surface graze through." },
-                { "Slider_cliprange", "Bind range: painted body verts within this distance of a garment are guarded by it. Raise it if deep flesh still escapes, lower it to limit the guard to skin-tight areas." },
-                { "Slider_clipstr", "Blend of the correction (1 = never allowed through, lower = soft/partial). Use below 1 only if the flattening reads too hard." },
-                { "Toggle_NativeOff", "Disable VNyan/native spring & dynamic bones while squishing: they fight the mesh simulation." },
-                { "Toggle_HalfRate", "HALF-RATE physics: compute the simulation every 2nd frame (with doubled timestep) and hold the result in between, which nearly halves the physics cost on slower PCs. Skinning/animation still updates every frame, so it is barely visible." },
-                { "Toggle_HalfRateLerp", "HALF-RATE + SMOOTH: like half-rate physics, but held frames show a blend between the last two physics ticks instead of a repeat, for smoother motion at the same cost, with half a tick of extra latency. Mutually exclusive with the other rate options." },
-                { "Toggle_AsyncSim", "ASYNC physics: run the whole simulation on a background worker thread. The main thread only captures inputs and applies last frame's result, so almost the entire physics cost disappears from the frame. Costs 1 frame of physics latency. Mutually exclusive with the half-rate options; disabled while F10 debug is on." },
-                { "Toggle_NativeScoped", "Only disable native physics on bones that drive painted regions (instead of everywhere)." },
-                { "Button_Reload", "Re-read the saved config from disk and re-bind." },
-                { "Button_Save", "Write everything to " + CONFIG_FILE + "." },
-                { "Button_Close", "Hide this window (plugin keeps running)." },
+                if (selRegion == null) return;
+                selRegion.enabled = v;
+                // the stage blocks hold a copy of the flag, and the jell-o cage and the field
+                // are built from the enabled regions: without this the tick only took effect
+                // after a save, and the cage never grew to include the region at all
+                selRegion.Sync();
+                if (selProxy != null) selProxy.RebuildSims(boundAvatar, boundAnimator);
+                QueueStageRebuild(selProxy);
             });
-            HookToggle(regionEnabledToggle, v => { if (selRegion != null) selRegion.enabled = v; });
-            HookToggle(paintToggle, v => { paintMode = v; if (v && overlayToggle != null && !overlayToggle.isOn) overlayToggle.isOn = true; SetStatus(v ? "painting: LMB adds weight (Subtract button for erase)" : "paint off"); });
-            HookToggle(overlayToggle, v => { if (selProxy != null) { selProxy.SetOverlay(v); if (v) selProxy.RefreshOverlayColors(selRegion); } });
-            HookToggle(gravityPoseToggle, v => { if (selRegion != null) selRegion.gravityPoseOnly = v; });
+            HookToggle(paintToggle, v =>
+            {
+                paintMode = v;
+                if (v && overlayToggle != null && !overlayToggle.isOn) overlayToggle.isOn = true;
+                bool live = config.settings != null && config.settings.enabled && selProxy != null;
+                SetStatus(!v ? "paint off" : live ? "painting: LMB adds weight (Subtract button for erase)"
+                                               : "painting needs the suite switched On (top right)");
+            });
+            HookToggle(overlayToggle, v => { ApplyOverlayToSel(); });
+            HookToggle(gravityPoseToggle, v => { if (selRegion != null) { selRegion.gravityPoseOnly = v; selRegion.Sync(); } });
 
             if (meshDropdown != null) meshDropdown.onValueChanged.AddListener(OnMeshSelected);
             if (regionDropdown != null) regionDropdown.onValueChanged.AddListener(OnRegionSelected);
-            if (regionNameInput != null) regionNameInput.onEndEdit.AddListener(t => { if (!suppress && selRegion != null && t.Length > 0) { selRegion.name = t; RefreshRegionList(); } });
-            if (refBoneInput != null) refBoneInput.onEndEdit.AddListener(t => { if (!suppress && selRegion != null) { selRegion.refBone = t; RebindSel(); } });
+            if (regionNameInput != null) regionNameInput.onEndEdit.AddListener(t => { if (!suppress && selRegion != null && t.Length > 0) { selRegion.name = t; selRegion.Sync(); RefreshRegionList(); } });
+            if (refBoneInput != null) refBoneInput.onEndEdit.AddListener(t => { if (!suppress && selRegion != null) { selRegion.refBone = t; selRegion.Sync(); RebindSel(); } });
 
             WireButton("Button_EnableMesh", OnEnableMesh);
             WireButton("Button_DisableMesh", OnDisableMesh);
@@ -1286,15 +1517,19 @@ namespace SoftBodySuite
                     if (fldProxies[i] != null && fldProxies[i].Alive) fc += fldProxies[i].CapsuleCount;
                 if (MeshProxy.debugDraw) SetStatus("collider visualisation ON, field capsules: " + fc);
             });
+            WireButton("Button_ShowRemesh", OnShowCage);
+            WireButton("Button_SharpOverlay", OnSharpOverlay);
+            WireButton("Button_HideMeshes", OnHideMeshes);
+            SetButtonCaption("Button_HideMeshes", "Meshes to skip...");   // it hides nothing on screen
             WireButton("Button_BlurWeights", OnBlurWeights);
             SetupRegionPresetUi();
             WireButton("Button_ApplyMulti", OpenApplyPanel);
             // Each stage has its own frame-rate cheats now, so each gets its own row.
             // Half-rate and half-rate-lerp are two ways of doing the same thing, so
             // ticking one unticks the other for that stage.
-            WirePerf("wob", config.settings.wobble, true);
-            WirePerf("jel", config.settings.jello, false);   // jell-o has no worker thread
-            WirePerf("sq", config.settings.squish, true);
+            WirePerf("wob", () => config.settings.wobble, true);
+            WirePerf("jel", () => config.settings.jello, false);   // jell-o has no worker thread
+            WirePerf("sq", () => config.settings.squish, true);
             HookToggle(FindControl<Toggle>("Toggle_NativeOff"), v => { config.settings.nativeDisable = v; ApplyNativeOverride(); });
             HookToggle(FindControl<Toggle>("Toggle_NativeScoped"), v => { config.settings.nativeScoped = v; ApplyNativeOverride(); });
             WireButton("Button_Undo", DoUndo);
@@ -1302,23 +1537,27 @@ namespace SoftBodySuite
             HookToggle(FindControl<Toggle>("Toggle_GroupChildren"), v => groupChildren = v);
             WireButton("Button_AddCollider", OnAddCollider);
             WireButton("Button_RemoveCollider", OnRemoveCollider);
-            WireButton("Button_Reload", () => { LoadConfig(); Rebind(); RefreshMeshList(); SetStatus("reloaded from disk"); });
+            WireButton("Button_Reload", ReloadFromDisk);
             WireButton("Button_Save", SaveConfig);
-            WireButton("Button_Close", () => window.SetActive(false));
+            // Button_Close is replaced by the X in the header (SetupWindowChrome)
 
             // sliders: key -> range
             HookSlider("radius", 0.005f, 0.3f, v => brushRadius = v);
             HookSlider("strength", 0.02f, 1f, v => brushStrength = v);
-            HookSlider("overlayop", 0.05f, 1f, v => { if (selProxy != null) selProxy.SetOverlayOpacity(v); });
+            HookSlider("overlayop", 0.05f, 1f, v => { overlayOpacityVal = v; if (selProxy != null) selProxy.SetOverlayOpacity(v); });
             HookSlider("groupthr", 0.01f, 1f, v => groupThreshold = v);
             clipGuardToggle = FindControl<Toggle>("Toggle_clipguard");
             if (clipGuardToggle != null) clipGuardToggle.onValueChanged.AddListener(v =>
             {
                 if (suppress || config.settings == null) return;
+                PushParamUndo("clipguard");
                 config.settings.cloth.guard.enabled = v;
+                // same rule as the follow switch: the Clothes stage runs while either half is on
+                config.settings.cloth.enabled = config.settings.cloth.follow.enabled || v;
                 for (int i = 0; i < proxies.Count; i++) proxies[i].ClipGuardInvalidate();
-                SetStatus(v ? "clip guard ON: flesh will be held inside the clothes covering it"
-                            : "clip guard off");
+                SetStatus(v ? "tuck on: flesh is held inside the clothes covering it"
+                            : "tuck off");
+                ClothesChanged();
             });
             HookSlider("clipclear", 0f, 0.03f, v =>
             { if (config.settings != null) config.settings.cloth.guard.clearance = v; });
@@ -1340,18 +1579,13 @@ namespace SoftBodySuite
                 suppress = false;
             }
             // ---- global settings that came from the other two studios ----
-            HookSlider("remeshsize", 0.002f, 0.15f, v => { if (config.settings != null) config.settings.jello.remeshSize = v; });
-            HookSlider("remeshpasses", 5f, 20f, v => { if (config.settings != null) config.settings.jello.remeshPasses = v; });
+            HookSlider("remeshsize", 0.002f, 0.15f, v => { if (config.settings != null) { config.settings.jello.remeshSize = v; QueueJelloCage(); } });
+            HookSlider("remeshpasses", 5f, 20f, v => { if (config.settings != null) { config.settings.jello.remeshPasses = v; QueueJelloCage(); } });
             HookSlider("projavg", 0f, 30f, v => { if (config.settings != null) config.settings.jello.projAvg = v; });
             HookSlider("proxysmooth", 0f, 60f, v => { if (config.settings != null) config.settings.jello.proxySmooth = v; });
             HookSlider("seamlevel", 0f, 40f, v => { if (config.settings != null) config.settings.jello.seamLevel = v; });
             HookSlider("seamrange", 0f, 0.08f, v => { if (config.settings != null) config.settings.jello.seamRange = v; });
             HookSlider("seammax", 0f, 0.05f, v => { if (config.settings != null) config.settings.jello.seamMaxStretch = v; });
-            HookSlider("boost", 0f, 2f, v => { if (config.settings != null) config.settings.jello.boostStrength = v; });
-            HookSlider("boostspread", 0f, 60f, v => { if (config.settings != null) config.settings.jello.boostSpread = v; });
-            HookSlider("boostmax", 0.001f, 0.05f, v => { if (config.settings != null) config.settings.jello.boostMax = v; });
-            HookSlider("slapsens", 0f, 2f, v => { if (config.settings != null) config.settings.jello.slapSens = v; });
-            HookSlider("slappower", 0f, 2f, v => { if (config.settings != null) config.settings.jello.slapPower = v; });
             HookSlider("cagefollow", 0.005f, JelloProxy.FOLLOW_RANGE_MAX, v => { if (config.settings != null) config.settings.cloth.follow.range = v; });
             HookSlider("cagefolx", -0.5f, 0.5f, v => { if (config.settings != null) config.settings.cloth.follow.offsetX = v; });
             HookSlider("cagefoly", -0.5f, 0.5f, v => { if (config.settings != null) config.settings.cloth.follow.offsetY = v; });
@@ -1366,7 +1600,7 @@ namespace SoftBodySuite
             HookSlider("cageminclear", 0f, 0.02f, v => { if (config.settings != null) config.settings.cloth.follow.minClear = v; });
             HookSlider("cagefolsharp", 0f, 1f, v => { if (config.settings != null) config.settings.cloth.follow.folSharp = v; });
             HookSlider("cagefolsm", 0f, 40f, v => { if (config.settings != null) config.settings.cloth.follow.folSmooth = v; });
-            HookToggle(FindControl<Toggle>("Toggle_skinguard"), v => { if (config.settings != null) config.settings.cloth.follow.skinGuard = v; });
+            HookToggle(FindControl<Toggle>("Toggle_skinguard"), v => { if (config.settings != null) { PushParamUndo("skinguard"); config.settings.cloth.follow.skinGuard = v; } });
             HookSlider("sggap", 0f, 0.03f, v => { if (config.settings != null) config.settings.cloth.follow.guardGap = v; });
             HookSlider("sgreach", 0.01f, 0.2f, v => { if (config.settings != null) config.settings.cloth.follow.guardReach = v; });
             HookSlider("sgsoft", 0.1f, 6f, v => { if (config.settings != null) config.settings.cloth.follow.guardSoft = v; });
@@ -1379,10 +1613,11 @@ namespace SoftBodySuite
             HookSlider("jel_substeps", 1f, 8f, v => { if (config.settings != null) config.settings.jello.substeps = Mathf.RoundToInt(v); });
             HookSlider("sq_substeps", 1f, 8f, v => { if (config.settings != null) config.settings.squish.substeps = Mathf.RoundToInt(v); });
             HookToggle(FindControl<Toggle>("Toggle_useremesh"), v => { if (config.settings != null) { config.settings.jello.useRemesh = v ? 1f : 0f; Rebind(); } });
-            HookToggle(FindControl<Toggle>("Toggle_cagedrive"), v => { if (config.settings != null) { config.settings.cloth.follow.enabled = v; config.settings.cloth.enabled = config.settings.cloth.follow.enabled || config.settings.cloth.guard.enabled; } });
-            HookToggle(FindControl<Toggle>("Toggle_cagewhole"), v => { if (config.settings != null) config.settings.cloth.follow.bindWhole = v; });
-            HookToggle(FindControl<Toggle>("Toggle_bonefilter"), v => { if (config.settings != null) config.settings.cloth.follow.boneFilter = v; });
-            HookToggle(FindControl<Toggle>("Toggle_clothout"), v => { if (config.settings != null) config.settings.cloth.follow.clothOutside = v; });
+            HookToggle(FindControl<Toggle>("Toggle_cagepieces"), v => { if (config.settings != null) { config.settings.jello.cagePieces = v; Rebind(); } });
+            HookToggle(FindControl<Toggle>("Toggle_cagedrive"), v => { if (config.settings != null) { PushParamUndo("cagedrive"); config.settings.cloth.follow.enabled = v; config.settings.cloth.enabled = config.settings.cloth.follow.enabled || config.settings.cloth.guard.enabled; ClothesChanged(); } });
+            HookToggle(FindControl<Toggle>("Toggle_cagewhole"), v => { if (config.settings != null) { PushParamUndo("cagewhole"); config.settings.cloth.follow.bindWhole = v; } });
+            HookToggle(FindControl<Toggle>("Toggle_bonefilter"), v => { if (config.settings != null) { PushParamUndo("bonefilter"); config.settings.cloth.follow.boneFilter = v; } });
+            HookToggle(FindControl<Toggle>("Toggle_clothout"), v => { if (config.settings != null) { PushParamUndo("clothout"); config.settings.cloth.follow.clothOutside = v; } });
 
             EnsurePresets();
             presetDropdown = FindControl<Dropdown>("Dropdown_Preset");
@@ -1429,8 +1664,6 @@ namespace SoftBodySuite
             HookRegionSlider("wob_stretch", 0f, 1f, (r, v) => r.wobble.stretch = v, r => r.wobble.stretch);
             HookRegionSlider("wob_turb", 0f, 1f, (r, v) => r.wobble.turbulence = v, r => r.wobble.turbulence);
             HookRegionSlider("wob_turbsize", 0f, 1f, (r, v) => r.wobble.turbSize = v, r => r.wobble.turbSize);
-            HookRegionSlider("wob_cellulite", 0f, 1f, (r, v) => r.wobble.cellulite = v, r => r.wobble.cellulite);
-            HookRegionSlider("wob_cellsize", 0f, 1f, (r, v) => r.wobble.celluliteSize = v, r => r.wobble.celluliteSize);
             HookRegionSlider("wob_squish", 0f, 2f, (r, v) => r.wobble.squish = v, r => r.wobble.squish);
             HookRegionSlider("wob_squishdepth", 0f, 0.2f, (r, v) => r.wobble.squishDepth = v, r => r.wobble.squishDepth);
             HookRegionSlider("wob_bulge", 0f, 2f, (r, v) => r.wobble.bulge = v, r => r.wobble.bulge);
@@ -1444,6 +1677,34 @@ namespace SoftBodySuite
             HookRegionSlider("wob_swaydamp", 0f, 1f, (r, v) => r.wobble.swayDamp = v, r => r.wobble.swayDamp);
             HookRegionSlider("wob_twistspeed", 0.05f, 3f, (r, v) => r.wobble.twistSpeed = v, r => r.wobble.twistSpeed);
             HookRegionSlider("wob_twistdamp", 0f, 1f, (r, v) => r.wobble.twistDamp = v, r => r.wobble.twistDamp);
+            HookRegionSlider("wob_clap", 0f, 2f, (r, v) => r.wobble.clap = v, r => r.wobble.clap);
+            HookRegionSlider("wob_claplift", 0f, 3f, (r, v) => r.wobble.clapLift = v, r => r.wobble.clapLift);
+            HookRegionSlider("wob_clapspread", -1f, 1f, (r, v) => r.wobble.clapSpread = v, r => r.wobble.clapSpread);
+            HookRegionSlider("wob_clapfwd", 0f, 1f, (r, v) => r.wobble.clapForward = v, r => r.wobble.clapForward);
+            HookRegionSlider("wob_clapliftsp", 0.05f, 3f, (r, v) => r.wobble.clapLiftSpeed = v, r => r.wobble.clapLiftSpeed);
+            HookRegionSlider("wob_clapliftdamp", 0f, 1f, (r, v) => r.wobble.clapLiftDamp = v, r => r.wobble.clapLiftDamp);
+            HookRegionSlider("wob_clapswingsp", 0.05f, 3f, (r, v) => r.wobble.clapSwingSpeed = v, r => r.wobble.clapSwingSpeed);
+            HookRegionSlider("wob_clapswingdamp", 0f, 1f, (r, v) => r.wobble.clapSwingDamp = v, r => r.wobble.clapSwingDamp);
+            HookRegionSlider("wob_clapgap", 0f, 10f, (r, v) => r.wobble.clapGap = v, r => r.wobble.clapGap);
+            HookRegionSlider("wob_clapbounce", 0f, 1f, (r, v) => r.wobble.clapBounce = v, r => r.wobble.clapBounce);
+            HookRegionSlider("wob_clapsquash", 0f, 1f, (r, v) => r.wobble.clapSquash = v, r => r.wobble.clapSquash);
+            HookRegionSlider("wob_clapripple", 0f, 1f, (r, v) => r.wobble.clapRipple = v, r => r.wobble.clapRipple);
+            HookRegionSlider("wob_clapwave", 0f, 1.5f, (r, v) => r.wobble.clapWave = v, r => r.wobble.clapWave);
+            HookRegionSlider("wob_clapwavesp", 0.5f, 10f, (r, v) => r.wobble.clapWaveSpeed = v, r => r.wobble.clapWaveSpeed);
+            HookRegionSlider("wob_clapwavew", 0.08f, 0.4f, (r, v) => r.wobble.clapWaveWidth = v, r => r.wobble.clapWaveWidth);
+            HookRegionSlider("wob_clapwavereach", 0.3f, 2f, (r, v) => r.wobble.clapWaveReach = v, r => r.wobble.clapWaveReach);
+            HookRegionSlider("wob_clapwavefade", 0f, 4f, (r, v) => r.wobble.clapWaveFade = v, r => r.wobble.clapWaveFade);
+            HookRegionSlider("wob_claphang", 0f, 1f, (r, v) => r.wobble.clapHang = v, r => r.wobble.clapHang);
+            HookRegionSlider("wob_clapreach", 0.005f, 0.2f, (r, v) => r.wobble.clapReach = v, r => r.wobble.clapReach);
+            HookRegionSlider("wob_clapdrop", 0.005f, 0.2f, (r, v) => r.wobble.clapDrop = v, r => r.wobble.clapDrop);
+            HookRegionSlider("wob_clapsnap", 0f, 1f, (r, v) => r.wobble.clapSnap = v, r => r.wobble.clapSnap);
+            HookRegionSlider("wob_clapslam", 1f, 3f, (r, v) => r.wobble.clapSlam = v, r => r.wobble.clapSlam);
+            HookRegionSlider("wob_clapside", 0f, 3f, (r, v) => r.wobble.clapSide = v, r => r.wobble.clapSide);
+            HookRegionSlider("wob_clapmid", 0f, 1f, (r, v) => r.wobble.clapMid = v, r => r.wobble.clapMid);
+            HookRegionSlider("wob_clapuneven", 0f, 1f, (r, v) => r.wobble.clapUneven = v, r => r.wobble.clapUneven);
+            HookRegionSlider("wob_clapsmooth", 0f, 0.15f, (r, v) => r.wobble.clapSmooth = v, r => r.wobble.clapSmooth);
+            HookRegionSlider("wob_clapcircle", 0f, 2f, (r, v) => r.wobble.clapCircle = v, r => r.wobble.clapCircle);
+            HookRegionSlider("wob_clapcircdir", -1f, 1f, (r, v) => r.wobble.clapCircleDir = v, r => r.wobble.clapCircleDir);
 
             // ----- Jell-o -----
             HookRegionSlider("jel_jiggle", 0f, 2f, (r, v) => r.jello.jiggle = v, r => r.jello.jiggle);
@@ -1451,7 +1712,7 @@ namespace SoftBodySuite
             HookRegionSlider("jel_damping", 0f, 1f, (r, v) => r.jello.damping = v, r => r.jello.damping);
             HookRegionSlider("jel_bounce", 0f, 2f, (r, v) => r.jello.bounce = v, r => r.jello.bounce);
             HookRegionSlider("jel_maxoff", 0.005f, 0.25f, (r, v) => r.jello.maxOffset = v, r => r.jello.maxOffset);
-            HookRegionSlider("jel_gravity", 0f, 2f, (r, v) => r.jello.gravity = v, r => r.jello.gravity);
+            HookRegionSlider("jel_gravity", 0f, 1f, (r, v) => r.jello.gravity = v, r => r.jello.gravity);
             HookRegionSlider("jel_cloth", 0f, 1f, (r, v) => r.jello.clothRipple = v, r => r.jello.clothRipple);
             HookRegionSlider("jel_clothsize", 0f, 1f, (r, v) => r.jello.clothSize = v, r => r.jello.clothSize);
             HookRegionSlider("jel_jello", 0f, 1f, (r, v) => r.jello.jello = v, r => r.jello.jello);
@@ -1466,20 +1727,14 @@ namespace SoftBodySuite
             HookRegionSlider("jel_stretch", 0f, 1f, (r, v) => r.jello.stretch = v, r => r.jello.stretch);
             HookRegionSlider("jel_turb", 0f, 1f, (r, v) => r.jello.turbulence = v, r => r.jello.turbulence);
             HookRegionSlider("jel_turbsize", 0f, 1f, (r, v) => r.jello.turbSize = v, r => r.jello.turbSize);
-            HookRegionSlider("jel_cellulite", 0f, 1f, (r, v) => r.jello.cellulite = v, r => r.jello.cellulite);
-            HookRegionSlider("jel_cellsize", 0f, 1f, (r, v) => r.jello.celluliteSize = v, r => r.jello.celluliteSize);
-            HookRegionSlider("jel_squish", 0f, 2f, (r, v) => r.jello.squish = v, r => r.jello.squish);
             HookRegionSlider("jel_squishdepth", 0f, 0.2f, (r, v) => r.jello.squishDepth = v, r => r.jello.squishDepth);
-            HookRegionSlider("jel_bulge", 0f, 2f, (r, v) => r.jello.bulge = v, r => r.jello.bulge);
             HookRegionSlider("jel_selfsquish", 0f, 2f, (r, v) => r.jello.selfSquish = v, r => r.jello.selfSquish);
-            HookRegionSlider("jel_maxdent", 0f, 0.15f, (r, v) => r.jello.maxDent = v, r => r.jello.maxDent);
-            HookRegionSlider("jel_evacbone", 0f, 2f, (r, v) => r.jello.evacBone = v, r => r.jello.evacBone);
-            HookRegionSlider("jel_evacblob", 0f, 2f, (r, v) => r.jello.evacBlob = v, r => r.jello.evacBlob);
             HookRegionSlider("jel_xiter", 1f, 20f, (r, v) => r.jello.xIter = v, r => r.jello.xIter);
             HookRegionSlider("jel_xstretch", 0f, 1f, (r, v) => r.jello.xStretch = v, r => r.jello.xStretch);
             HookRegionSlider("jel_xattach", 0f, 1f, (r, v) => r.jello.xAttach = v, r => r.jello.xAttach);
             HookRegionSlider("jel_xmaxstretch", 0f, 0.4f, (r, v) => r.jello.xMaxStretch = v, r => r.jello.xMaxStretch);
-            HookRegionSlider("jel_xpressure", 0f, 4f, (r, v) => r.jello.xPressure = v, r => r.jello.xPressure);
+            HookRegionSlider("jel_xtether", 0f, 1f, (r, v) => r.jello.xTether = v, r => r.jello.xTether);
+            HookRegionSlider("jel_xpressure", 0f, 2f, (r, v) => r.jello.xPressure = v, r => r.jello.xPressure);
             HookRegionSlider("jel_xgrid", 0.002f, 1f, (r, v) => r.jello.xGrid = v, r => r.jello.xGrid);
             HookRegionSlider("jel_xgridmin", 0.001f, 0.05f, (r, v) => r.jello.xGridMin = v, r => r.jello.xGridMin);
             HookRegionSlider("jel_xgridmax", 0.002f, 0.1f, (r, v) => r.jello.xGridMax = v, r => r.jello.xGridMax);
@@ -1513,8 +1768,6 @@ namespace SoftBodySuite
             HookRegionSlider("sq_stretch", 0f, 1f, (r, v) => r.squish.stretch = v, r => r.squish.stretch);
             HookRegionSlider("sq_turb", 0f, 1f, (r, v) => r.squish.turbulence = v, r => r.squish.turbulence);
             HookRegionSlider("sq_turbsize", 0f, 1f, (r, v) => r.squish.turbSize = v, r => r.squish.turbSize);
-            HookRegionSlider("sq_cellulite", 0f, 1f, (r, v) => r.squish.cellulite = v, r => r.squish.cellulite);
-            HookRegionSlider("sq_cellsize", 0f, 1f, (r, v) => r.squish.celluliteSize = v, r => r.squish.celluliteSize);
             HookRegionSlider("sq_squish", 0f, 2f, (r, v) => r.squish.squish = v, r => r.squish.squish);
             HookRegionSlider("sq_squishdepth", 0f, 0.2f, (r, v) => r.squish.squishDepth = v, r => r.squish.squishDepth);
             HookRegionSlider("sq_bulge", 0f, 2f, (r, v) => r.squish.bulge = v, r => r.squish.bulge);
@@ -1536,7 +1789,79 @@ namespace SoftBodySuite
 
             PushSettingsToUI();
             BuildSections();
+            try { FinishUi(); }
+            catch (Exception e) { Debug.LogWarning("[SoftBody] ui: the finishing pass failed: " + e); }
+            // last, so the X ends up the last child of the window and nothing covers its clicks
+            try { SetupWindowChrome(); }
+            catch (Exception e) { Debug.LogWarning("[SfxField] window X / header layout failed: " + e.Message); }
             window.SetActive(false);
+        }
+
+        // ---------- window chrome: the shared X, the On toggle moved clear of it, no footer Close ----------
+        RectTransform windowRt;   // the main window root (null until SetupWindow made it)
+        float badgeInset;         // CheckForUpdate's extraRightInset: keeps the update badge left of the On toggle
+
+        void SetupWindowChrome()
+        {
+            windowRt = window.transform as RectTransform;
+            if (windowRt == null) return;
+            float W = windowRt.rect.width;                                  // 440
+            float xLeft = W - PluginChrome.XInset - PluginChrome.XSize;     // the X covers x xLeft..W-12, y 8..32
+            float freeRight = xLeft;                                        // header controls end 6 px left of this
+            // The master "On" toggle sat in the top-right corner (x 376..432) with its "?" chip
+            // pinned to its own top-right corner, right where the X goes: slide both left.
+            RectTransform on = window.transform.Find("Toggle_Enabled") as RectTransform;
+            if (on != null)
+            {
+                float left = on.anchorMin.x * W + on.anchoredPosition.x - on.pivot.x * on.rect.width;
+                float shift = (xLeft - 6f) - (left + on.rect.width);
+                if (shift < 0f) { on.anchoredPosition += new Vector2(shift, 0f); left += shift; }
+                freeRight = left;
+            }
+            badgeInset = Mathf.Max(0f, xLeft - freeRight);
+            PluginChrome.EnsureCloseX(windowRt, delegate { window.SetActive(false); }, null);
+            // the footer was Reload | Save | Close; Reload and Save now share the row
+            PluginChrome.HideOtherClose(windowRt, "Button_Close");
+        }
+
+        // The badge lands over the right half of the centred title, so while it is shown the
+        // title moves to the left end of the header row and stops short of the badge.
+        void OnUpdateBadge(RectTransform badge)
+        {
+            if (badge == null || windowRt == null) return;
+            Transform tt = windowRt.Find("Title");
+            Text title = tt != null ? tt.GetComponent<Text>() : null;
+            if (title != null)
+            {
+                RectTransform trt = title.rectTransform;
+                float badgeLeft = windowRt.rect.width + badge.anchoredPosition.x - badge.rect.width;
+                title.alignment = TextAnchor.MiddleLeft;
+                trt.sizeDelta = new Vector2(Mathf.Max(60f, badgeLeft - 6f - trt.anchoredPosition.x), trt.sizeDelta.y);
+            }
+            Transform x = windowRt.Find(PluginChrome.CloseXName);
+            if (x != null) x.SetAsLastSibling();
+        }
+
+        // The shared X in a runtime panel's top-right corner. The panel's "Title" row is
+        // narrowed to end before it, and a long title shrinks to fit instead of running under it.
+        void PanelCloseX(GameObject panel, UnityEngine.Events.UnityAction onClose)
+        {
+            RectTransform prt = panel != null ? panel.transform as RectTransform : null;
+            if (prt == null) return;
+            Transform tt = prt.Find("Title");
+            Text title = tt != null ? tt.GetComponent<Text>() : null;
+            if (title != null)
+            {
+                RectTransform trt = title.rectTransform;
+                float maxW = prt.rect.width - PluginChrome.XInset - PluginChrome.XSize - 6f - trt.anchoredPosition.x;
+                if (trt.sizeDelta.x > maxW) trt.sizeDelta = new Vector2(maxW, trt.sizeDelta.y);
+                title.horizontalOverflow = HorizontalWrapMode.Wrap;
+                title.verticalOverflow = VerticalWrapMode.Truncate;
+                title.resizeTextMaxSize = title.fontSize;
+                title.resizeTextMinSize = 9;
+                title.resizeTextForBestFit = true;
+            }
+            PluginChrome.EnsureCloseX(prt, onClose, null);
         }
 
         // ==================== stage 4: the field UI ====================
@@ -1556,6 +1881,7 @@ namespace SoftBodySuite
             SoftBodySuite.Field.FieldPresets.DescribeAll(fieldSchema);
             DescribeFieldStageRows(fieldSchema);
             DescribeFieldPresetButtons(fieldSchema);
+            DescribeGarmentRows(fieldSchema);
 
             // sectionContent is normally assigned inside BuildSections, which has not run
             // yet: Materialise has to go first so BuildSections picks the clones up when
@@ -1569,6 +1895,7 @@ namespace SoftBodySuite
             }
 
             int made = fieldSchema.Materialise(window.transform, sectionContent);
+            AddTooltips(SuiteTips.All());   // rows made at runtime
             AddTooltips(fieldSchema.Tooltips());
             int missing, orphaned;
             fieldSchema.SelfCheck(window.transform, out missing, out orphaned);
@@ -1596,12 +1923,14 @@ namespace SoftBodySuite
                     t.onValueChanged.AddListener(delegate (bool vv)
                     {
                         if (suppress || selRegion == null) return;
+                        PushParamUndo("Toggle_" + captured.key);
                         captured.set(selRegion.field, vv ? 1f : 0f);
                     });
                 }
             }
 
             HookFieldPresetButtons();
+            HookGarmentButton();
             HookFieldStageRows();
             HookRipplePickButtons();
         }
@@ -1613,27 +1942,32 @@ namespace SoftBodySuite
             string sec = "Field · Cage";
             sch.AddSection(sec);
             sch.AddSlider(sec, "fld_remeshsize", "Cage Edge", 0.002f, 0.05f, 0.008f, null, null);
-            sch.AddSlider(sec, "fld_remeshpasses", "Remesh Passes", 0f, 16f, 8f, null, null);
-            sch.AddSlider(sec, "fld_projavg", "Projection Average", 0f, 8f, 0f, null, null);
-            sch.AddSlider(sec, "fld_proxysmooth", "Proxy Smooth", 0f, 8f, 0f, null, null);
+            sch.AddSlider(sec, "fld_remeshpasses", "Remesh Passes", 5f, 16f, 8f, null, null).wholeNumbers = true;   // rounded to whole passes
+            sch.AddSlider(sec, "fld_projavg", "Projection Average", 0f, 8f, 0f, null, null).wholeNumbers = true;
+            sch.AddSlider(sec, "fld_proxysmooth", "Proxy Smooth", 0f, 8f, 0f, null, null).wholeNumbers = true;
+            sch.AddToggle(sec, "fld_cagepieces", "Keep Pieces Apart", true, null, null);
             sch.AddToggle(sec, "fld_HalfRate", "Half Rate", false, null, null);
             sch.AddToggle(sec, "fld_HalfRateLerp", "Half Rate (blend)", false, null, null);
             sch.AddToggle(sec, "fld_AsyncSim", "Async Sim", false, null, null);
-            sch.Tooltip("fld_remeshsize", "Target edge length of the field's own cage, in metres. "
-                        + "Smaller is finer and much slower; 0.008 is the size every default was tuned at.");
-            sch.Tooltip("fld_AsyncSim", "Runs the field maths on a background thread while the frame renders. Much higher fps; the effect shows one frame later. Replaces Half Rate while on.");
+        }
+
+        // The cage numbers sit on the settings object, which a preset or Reload replaces, so every
+        // handler looks it up when it runs instead of holding the one that existed at start.
+        FieldStageSettings FieldStage()
+        {
+            return config != null && config.settings != null ? config.settings.field : null;
         }
 
         void HookFieldStageRows()
         {
             if (config == null || config.settings == null) return;
-            FieldStageSettings fs = config.settings.field;
-            HookSlider("fld_remeshsize", 0.002f, 0.05f, delegate (float v) { fs.remeshSize = v; });
-            HookSlider("fld_remeshpasses", 0f, 16f, delegate (float v) { fs.remeshPasses = v; });
-            HookSlider("fld_projavg", 0f, 8f, delegate (float v) { fs.projAvg = v; });
-            HookSlider("fld_proxysmooth", 0f, 8f, delegate (float v) { fs.proxySmooth = v; });
-            // canAsync false: it greys the toggle out exactly as the jell-o stage does.
-            WirePerf("fld", fs, true);   // the solve is Transform-free; see FieldProxy.SolveStep
+            HookSlider("fld_remeshsize", 0.002f, 0.05f, delegate (float v) { FieldStageSettings f = FieldStage(); if (f != null) { f.remeshSize = v; QueueFieldCageRebuild(); } });
+            HookSlider("fld_remeshpasses", 5f, 16f, delegate (float v) { FieldStageSettings f = FieldStage(); if (f != null) { f.remeshPasses = v; QueueFieldCageRebuild(); } });
+            HookSlider("fld_projavg", 0f, 8f, delegate (float v) { FieldStageSettings f = FieldStage(); if (f != null) f.projAvg = v; });
+            HookSlider("fld_proxysmooth", 0f, 8f, delegate (float v) { FieldStageSettings f = FieldStage(); if (f != null) f.proxySmooth = v; });
+            HookToggle(FindControl<Toggle>("Toggle_fld_cagepieces"), delegate (bool v)
+            { FieldStageSettings f = FieldStage(); if (f != null) { PushParamUndo("fld_cagepieces"); f.cagePieces = v; Rebind(); } });
+            WirePerf("fld", () => FieldStage(), true);   // the solve is Transform-free; see FieldProxy.SolveStep
         }
 
         // Twelve preset buttons, cloned like every other row. With Field Mix on a slider
@@ -1672,7 +2006,7 @@ namespace SoftBodySuite
                 b.onClick.AddListener(delegate ()
                 {
                     if (selRegion == null) { SetStatus("select a region first"); return; }
-                    PushUndo(selRegion);
+                    PushParamUndo("field preset " + captured);
                     if (!SoftBodySuite.Field.FieldPresets.Apply(captured, selRegion.field))
                     { SetStatus("field preset '" + captured + "' not found"); return; }
                     PushRegionToUI();
@@ -1695,6 +2029,260 @@ namespace SoftBodySuite
             }
         }
 
+        // ==================== garment list: which clothes effect each garment gets ====================
+        // One row per skinned mesh on the avatar that could be a garment, with Off / Follow /
+        // Guard / Both. The choices live in settings.cloth.garments, keyed by renderer name.
+        // The row that opens this panel is declared in the schema and cloned at runtime like
+        // the field rows, so the window prefab does not change.
+        const string GarmentKey = "garmentlist";
+        GameObject garmentPanel;
+        ScrollRect garmentScroll;
+        float garmentScrollPos = 1f;   // 1 = top; kept across the rebuild after each click
+        Vector2 garmentPos = new Vector2(-300f, 0f);
+
+        class GarmentRow
+        {
+            public string key;      // renderer name, what the settings file stores
+            public string label;    // what is shown (the key plus a note)
+            public bool onAvatar;
+        }
+
+        void DescribeGarmentRows(SoftBodySuite.Field.UiSchema sch)
+        {
+            string sec = "Garments";
+            sch.AddSection(sec);
+            sch.AddButton(sec, GarmentKey, "Choose per garment...");
+            // tight fit: the knobs live in settings.cloth.follow
+            sch.AddToggle(sec, "tf_on", "Tight fit", false, null, null);
+            sch.AddSlider(sec, "tf_gap", "Gap (mm)", 0f, 5f, 1f, null, null);
+            sch.AddSlider(sec, "tf_curve", "Curve allowance", 0f, 3f, 1f, null, null);
+            sch.AddSlider(sec, "tf_reach", "Reach (mm)", 2f, 20f, 10f, null, null);
+        }
+
+        void HookTightFit()
+        {
+            HookToggle(FindControl<Toggle>("Toggle_tf_on"), delegate (bool v)
+            { if (config != null && config.settings != null) config.settings.cloth.follow.tightFit = v; });
+            HookSlider("tf_gap", 0f, 5f, delegate (float v)
+            { if (config != null && config.settings != null) config.settings.cloth.follow.tightGap = v / 1000f; });
+            HookSlider("tf_curve", 0f, 3f, delegate (float v)
+            { if (config != null && config.settings != null) config.settings.cloth.follow.tightCurve = v; });
+            HookSlider("tf_reach", 2f, 20f, delegate (float v)
+            { if (config != null && config.settings != null) config.settings.cloth.follow.tightReach = v / 1000f; });
+        }
+
+        // the tight fit controls show the loaded settings (runs under `suppress`)
+        void PushTightFitToUI()
+        {
+            if (config == null || config.settings == null) return;
+            ClothFollow cf = config.settings.cloth.follow;
+            SetTog("Toggle_tf_on", cf.tightFit);
+            SetSlider("tf_gap", cf.tightGap * 1000f);
+            SetSlider("tf_curve", cf.tightCurve);
+            SetSlider("tf_reach", cf.tightReach * 1000f);
+        }
+
+        void HookGarmentButton()
+        {
+            HookTightFit();
+            Button b = FindControl<Button>("Button_" + GarmentKey);
+            if (b == null) return;
+            b.onClick.AddListener(delegate ()
+            {
+                try { OpenGarmentPanel(); }
+                catch (Exception e) { SetStatus("garment list failed: " + e.Message); }
+            });
+            RefreshGarmentButton();
+        }
+
+        void RefreshGarmentButton()
+        {
+            Button b = FindControl<Button>("Button_" + GarmentKey);
+            if (b == null) return;
+            Text t = b.GetComponentInChildren<Text>(true);
+            if (t == null) return;
+            int n = config != null && config.settings != null ? ClothRules.Count(config.settings.cloth) : 0;
+            t.text = n > 0 ? "Choose per garment... (" + n + " changed)" : "Choose per garment...";
+            FitButtonCaption(b);
+        }
+
+        // a mesh a stage is already driving as a body is not a garment
+        bool IsStageBody(SkinnedMeshRenderer r)
+        {
+            if (config != null && config.meshes != null)
+                for (int m = 0; m < config.meshes.Count; m++)
+                    if (config.meshes[m] != null && config.meshes[m].enabled && config.meshes[m].mesh == r.name) return true;
+            return r.transform.Find(r.name + "_WobbleProxy") != null
+                || r.transform.Find(r.name + "_SoftBodyProxy") != null
+                || r.transform.Find(r.name + "_SquishProxy") != null
+                || r.transform.Find(r.name + "_JelloProxy") != null
+                || r.transform.Find(r.name + "_FieldProxy") != null;
+        }
+
+        List<GarmentRow> GarmentRows()
+        {
+            List<GarmentRow> rows = new List<GarmentRow>();
+            HashSet<string> seen = new HashSet<string>();
+            if (boundAvatar != null)
+            {
+                SkinnedMeshRenderer[] rends = boundAvatar.GetComponentsInChildren<SkinnedMeshRenderer>(true);
+                for (int i = 0; i < rends.Length; i++)
+                {
+                    SkinnedMeshRenderer r = rends[i];
+                    if (r == null || r.sharedMesh == null || string.IsNullOrEmpty(r.name)) continue;
+                    if (IsStageBody(r)) continue;
+                    if (!seen.Add(r.name)) continue;   // two renderers with one name share one choice
+                    GarmentRow g = new GarmentRow();
+                    g.key = r.name; g.onAvatar = true;
+                    g.label = r.name + ((!r.enabled || !r.gameObject.activeInHierarchy) ? "  (hidden)" : "");
+                    rows.Add(g);
+                }
+            }
+            rows.Sort(delegate (GarmentRow a, GarmentRow b) { return string.Compare(a.key, b.key, StringComparison.OrdinalIgnoreCase); });
+            // choices kept for meshes this avatar does not have (another outfit, another model)
+            // stay in the list so they can be reset
+            List<GarmentRow> gone = new List<GarmentRow>();
+            ClothSettings cs = config != null && config.settings != null ? config.settings.cloth : null;
+            if (cs != null && cs.garments != null)
+                for (int i = 0; i < cs.garments.Count; i++)
+                {
+                    ClothGarment cg = cs.garments[i];
+                    if (cg == null || string.IsNullOrEmpty(cg.mesh) || seen.Contains(cg.mesh)) continue;
+                    seen.Add(cg.mesh);
+                    GarmentRow g = new GarmentRow();
+                    g.key = cg.mesh; g.onAvatar = false; g.label = cg.mesh + "  (not on this avatar)";
+                    gone.Add(g);
+                }
+            gone.Sort(delegate (GarmentRow a, GarmentRow b) { return string.Compare(a.key, b.key, StringComparison.OrdinalIgnoreCase); });
+            rows.AddRange(gone);
+            return rows;
+        }
+
+        void OpenGarmentPanel()
+        {
+            if (garmentPanel != null) { CloseGarmentPanel(); return; }
+            BuildGarmentPanel();
+        }
+
+        void CloseGarmentPanel()
+        {
+            if (garmentPanel == null) return;
+            garmentPos = garmentPanel.GetComponent<RectTransform>().anchoredPosition;
+            Destroy(garmentPanel); garmentPanel = null;
+        }
+
+        void RebuildGarmentPanel()
+        {
+            if (garmentPanel == null) return;
+            if (garmentScroll != null) garmentScrollPos = garmentScroll.verticalNormalizedPosition;
+            garmentPos = garmentPanel.GetComponent<RectTransform>().anchoredPosition;
+            Destroy(garmentPanel); garmentPanel = null;
+            BuildGarmentPanel();
+        }
+
+        // after a model load, a preset or a reload: the names on screen may be out of date
+        // the switches in Clothes decide which of the popup's warnings apply
+        void ClothesChanged()
+        {
+            RefreshSectionTicks();
+            RefreshGarmentUi();
+        }
+
+        void RefreshGarmentUi()
+        {
+            RefreshGarmentButton();
+            if (garmentPanel != null) RebuildGarmentPanel();
+        }
+
+        void SetGarmentMode(string mesh, ClothMode mode)
+        {
+            if (config == null || config.settings == null) return;
+            PushParamUndo("garment " + mesh);
+            ClothRules.SetMode(config.settings.cloth, mesh, mode);
+            JelloProxy.NudgeFollow(mesh);   // a garment that was backing off gets a fresh try now
+            RefreshGarmentButton();
+            RebuildGarmentPanel();
+            SetStatus("'" + mesh + "': " + mode + ". Press Save to keep it.");
+        }
+
+        void SetAllGarments(List<GarmentRow> rows, ClothMode mode)
+        {
+            if (config == null || config.settings == null) return;
+            PushParamUndo("all garments");
+            for (int i = 0; i < rows.Count; i++) ClothRules.SetMode(config.settings.cloth, rows[i].key, mode);
+            JelloProxy.NudgeFollow(null);
+            RefreshGarmentButton();
+            RebuildGarmentPanel();
+            SetStatus("every listed garment: " + mode + ". Press Save to keep it.");
+        }
+
+        void BuildGarmentPanel()
+        {
+            if (window == null || config == null || config.settings == null) return;
+            List<GarmentRow> rows = GarmentRows();
+            ClothSettings cs = config.settings.cloth;
+            float w = 480f, rowH = 24f, step = 28f, pad = 10f;
+            int visRows = FitRows(rows.Count, 146f, step, 16);
+            float vpH = visRows * step;
+            float h = 136f + vpH + 10f;
+            garmentPanel = MakeMgrPanel("SoftBodyGarmentList", w, h, garmentPos);
+            rtParent = garmentPanel;
+
+            float y = pad;
+            RtText("Title", "Garments", pad, y, w - 2 * pad, 20f, 13, FontStyle.Bold); y += 22f;
+            RtText("Sub", "Not changed means Both. Off: left alone. Follow: the cloth moves with the body. Guard: the body is tucked inside the cloth.",
+                pad, y, w - 2 * pad, 28f, 10, FontStyle.Italic); y += 30f;
+            string off = "";
+            SuiteSettings gs = config.settings;
+            if (!cs.enabled) off = "The Clothes section is switched off (its header tick), so these choices do nothing yet.";
+            else if (!cs.follow.enabled && !cs.guard.enabled) off = "Move the clothes onto the body and Tuck flesh back inside the clothes are both off.";
+            else if (!cs.follow.enabled) off = "Move the clothes onto the body is off, so Follow does nothing yet.";
+            else if (!cs.guard.enabled) off = "Tuck flesh back inside the clothes is off, so Guard does nothing yet.";
+            // the tuck only runs in the squish stage and only while the field is not the final stage
+            if (cs.guard.enabled && (!gs.squish.enabled || gs.field.enabled))
+                off += (off.Length > 0 ? " " : "") + "Tuck needs Squish on and Field off, so Guard does nothing yet.";
+            if (off.Length > 0) RtText("Warn", off, pad, y, w - 2 * pad, 28f, 10, FontStyle.Italic);
+            y += 32f;
+
+            // one row of buttons that sets every listed garment at once
+            float bw = 60f, gap = 4f;
+            float nameW = (w - 2 * pad) - 4 * (bw + gap) - 4f;
+            RtText("AllLbl", "All garments", pad, y + 3f, nameW, 18f, 11, FontStyle.Bold);
+            ClothMode[] modes = new ClothMode[] { ClothMode.Off, ClothMode.Follow, ClothMode.Guard, ClothMode.Both };
+            for (int k = 0; k < 4; k++)
+            {
+                ClothMode mk = modes[k];
+                RtButton("All_" + k, mk.ToString(), pad + nameW + 4f + k * (bw + gap), y, bw, rowH,
+                    delegate { SetAllGarments(rows, mk); });
+            }
+            y += rowH + 8f;
+
+            ScrollRect sr;
+            GameObject ct = MakeMgrList(garmentPanel, pad, y, w - 2 * pad, vpH, Mathf.Max(1, rows.Count) * step, out sr);
+            garmentScroll = sr;
+            rtParent = ct;
+            if (rows.Count == 0) RtText("None", "no skinned meshes on this avatar yet", 4f, 0f, w - 2 * pad, rowH, 11, FontStyle.Italic);
+            for (int i = 0; i < rows.Count; i++)
+            {
+                GarmentRow g = rows[i];
+                string key = g.key;
+                ClothMode cur = ClothRules.ModeOf(cs, key);
+                float ry = i * step;
+                RtText("N_" + i, g.label, 4f, ry + 3f, nameW - 4f, 18f, 11, FontStyle.Normal);
+                for (int k = 0; k < 4; k++)
+                {
+                    ClothMode mk = modes[k];
+                    bool on = mk == cur;
+                    RtButton("M_" + i + "_" + k, on ? "[" + mk + "]" : mk.ToString(), nameW + 4f + k * (bw + gap), ry, bw, rowH,
+                        delegate { SetGarmentMode(key, mk); },
+                        on ? new Color(0.65f, 1f, 0.65f, 1f) : new Color(1f, 1f, 1f, 0.75f));
+                }
+            }
+            rtParent = garmentPanel;
+            PanelCloseX(garmentPanel, CloseGarmentPanel);
+            if (rows.Count > visRows) sr.verticalNormalizedPosition = Mathf.Clamp01(garmentScrollPos);
+        }
+
         float groupThreshold = 0.25f;
 
         void ForceRestDisplay()
@@ -1710,6 +2298,8 @@ namespace SoftBodySuite
             for (int r = 0; r < selProxy.sims.Count; r++)
                 selProxy.ResolveRegionRefs(selProxy.sims[r], boundAvatar, boundAnimator);
             selProxy.ResolveColliderMeshes(boundAvatar);
+            // wobble, jell-o and field read their colliders and ref bone when their sims are built
+            QueueStageRebuild(selProxy);
             // the field kept its old collider list until a restart
             int i = proxies.IndexOf(selProxy);
             if (i >= 0 && i < fldProxies.Count && fldProxies[i] != null && fldProxies[i].Alive)
@@ -1737,6 +2327,9 @@ namespace SoftBodySuite
                 inp.onEndEdit.AddListener(txt =>
                 {
                     if (suppress) return;
+                    // leaving the box without typing must not write the rounded label back
+                    string shown;
+                    if (shownText.TryGetValue(key, out shown) && txt == shown) return;
                     float v;
                     if (!float.TryParse(txt, NumberStyles.Float, CultureInfo.InvariantCulture, out v)) { SetValueLabel(key, s.value); return; }
                     v = Mathf.Clamp(v, min, max);
@@ -1751,10 +2344,13 @@ namespace SoftBodySuite
             HookSlider(key, min, max, v => { if (selRegion != null) set(selRegion, v); });
         }
         readonly Dictionary<string, Func<SuiteRegion, float>> regionGetters = new Dictionary<string, Func<SuiteRegion, float>>();
+        readonly Dictionary<string, string> shownText = new Dictionary<string, string>();
 
 
         // Wires one stage's half-rate / half-rate-lerp / async row.
-        void WirePerf(string prefix, StageSettings st, bool canAsync)
+        // `get` hands back the stage block of the CURRENT config: a preset load or Reload
+        // replaces the whole settings object, so a block captured at wire time went stale.
+        void WirePerf(string prefix, Func<StageSettings> get, bool canAsync)
         {
             Toggle tHR = FindControl<Toggle>("Toggle_" + prefix + "_HalfRate");
             Toggle tHL = FindControl<Toggle>("Toggle_" + prefix + "_HalfRateLerp");
@@ -1762,6 +2358,7 @@ namespace SoftBodySuite
             if (tHR != null) tHR.onValueChanged.AddListener(v =>
             {
                 if (suppress) return;
+                StageSettings st = get();
                 st.halfRate = v;
                 if (v && st.halfRateLerp)
                 { st.halfRateLerp = false; suppress = true; if (tHL != null) tHL.isOn = false; suppress = false; }
@@ -1769,6 +2366,7 @@ namespace SoftBodySuite
             if (tHL != null) tHL.onValueChanged.AddListener(v =>
             {
                 if (suppress) return;
+                StageSettings st = get();
                 st.halfRateLerp = v;
                 if (v && st.halfRate)
                 { st.halfRate = false; suppress = true; if (tHR != null) tHR.isOn = false; suppress = false; }
@@ -1779,17 +2377,24 @@ namespace SoftBodySuite
                 {
                     // The jell-o solver reads collider transforms while it steps, which a
                     // worker thread is not allowed to do, so this one stays off.
-                    st.asyncSim = false;
-                    tAS.isOn = false;
                     tAS.interactable = false;
                 }
-                else tAS.onValueChanged.AddListener(v => { if (!suppress) st.asyncSim = v; });
+                else tAS.onValueChanged.AddListener(v => { if (!suppress) get().asyncSim = v; });
             }
+            PushPerfToUI(prefix, get(), canAsync);
+        }
+
+        // the three frame-rate toggles of one stage, from the settings
+        void PushPerfToUI(string prefix, StageSettings st, bool canAsync)
+        {
+            if (st == null) return;
+            if (!canAsync) st.asyncSim = false;
+            bool was = suppress;
             suppress = true;
-            if (tHR != null) tHR.isOn = st.halfRate;
-            if (tHL != null) tHL.isOn = st.halfRateLerp;
-            if (tAS != null && canAsync) tAS.isOn = st.asyncSim;
-            suppress = false;
+            SetTog("Toggle_" + prefix + "_HalfRate", st.halfRate);
+            SetTog("Toggle_" + prefix + "_HalfRateLerp", st.halfRateLerp);
+            SetTog("Toggle_" + prefix + "_AsyncSim", canAsync && st.asyncSim);
+            suppress = was;
         }
 
 
@@ -1808,11 +2413,6 @@ namespace SoftBodySuite
             SetSlider("seamlevel", st.jello.seamLevel);
             SetSlider("seamrange", st.jello.seamRange);
             SetSlider("seammax", st.jello.seamMaxStretch);
-            SetSlider("boost", st.jello.boostStrength);
-            SetSlider("boostspread", st.jello.boostSpread);
-            SetSlider("boostmax", st.jello.boostMax);
-            SetSlider("slapsens", st.jello.slapSens);
-            SetSlider("slappower", st.jello.slapPower);
 
             SetSlider("cagefollow", st.cloth.follow.range);
             SetSlider("cagefolx", st.cloth.follow.offsetX);
@@ -1841,6 +2441,12 @@ namespace SoftBodySuite
             SetSlider("wob_substeps", st.wobble.substeps);
             SetSlider("jel_substeps", st.jello.substeps);
             SetSlider("sq_substeps", st.squish.substeps);
+            PushPerfToUI("wob", st.wobble, true);
+            PushPerfToUI("jel", st.jello, false);
+            PushPerfToUI("sq", st.squish, true);
+            SetTog("Toggle_NativeOff", st.nativeDisable);
+            SetTog("Toggle_NativeScoped", st.nativeScoped);
+            if (enabledToggle != null) enabledToggle.isOn = st.enabled;
 
             SetSlider("fld_remeshsize", st.field.remeshSize);
             SetSlider("fld_remeshpasses", st.field.remeshPasses);
@@ -1850,13 +2456,28 @@ namespace SoftBodySuite
             SetTog("Toggle_fld_HalfRateLerp", st.field.halfRateLerp);
 
             SetTog("Toggle_useremesh", st.jello.useRemesh > 0.5f);
+            SetTog("Toggle_cagepieces", st.jello.cagePieces);
+            SetTog("Toggle_fld_cagepieces", st.field.cagePieces);
             SetTog("Toggle_cagedrive", st.cloth.follow.enabled);
             SetTog("Toggle_cagewhole", st.cloth.follow.bindWhole);
             SetTog("Toggle_bonefilter", st.cloth.follow.boneFilter);
             SetTog("Toggle_clothout", st.cloth.follow.clothOutside);
             SetTog("Toggle_clipguard", st.cloth.guard.enabled);
+            PushTightFitToUI();
+            // paint tools and the tuck sliders are not covered above
+            SetSlider("radius", brushRadius);
+            SetSlider("strength", brushStrength);
+            SetSlider("overlayop", overlayOpacityVal);
+            SetSlider("groupthr", groupThreshold);
+            SetTog("Toggle_GroupChildren", groupChildren);
+            SetSlider("clipclear", st.cloth.guard.clearance);
+            SetSlider("cliprange", st.cloth.guard.range);
+            SetSlider("clipstr", st.cloth.guard.strength);
+            SetTog("Toggle_fld_AsyncSim", st.field.asyncSim);
+            if (enabledToggle != null) enabledToggle.isOn = st.enabled;
 
             suppress = false;
+            RefreshGarmentUi();
         }
 
         void SetSlider(string key, float v)
@@ -1877,7 +2498,13 @@ namespace SoftBodySuite
         {
             InputField inp;
             if (valueInputs.TryGetValue(key, out inp) && inp != null && !inp.isFocused)
-                inp.text = v.ToString(key == "squishdepth" || key == "maxdent" ? "0.000" : "0.00", CultureInfo.InvariantCulture);
+            {
+                // enough decimals for the slider's range, so small values are not rounded away
+                Slider sl;
+                float span = sliders.TryGetValue(key, out sl) && sl != null ? sl.maxValue - sl.minValue : 1f;
+                inp.text = v.ToString(span <= 0.05f ? "0.0000" : span <= 0.3f ? "0.000" : "0.00", CultureInfo.InvariantCulture);
+                shownText[key] = inp.text;
+            }
         }
 
         // Unity dropdowns sometimes leave the closed caption blank after options rebuild
@@ -1910,97 +2537,6 @@ namespace SoftBodySuite
             ForceCaption(dd);
         }
 
-        // ---------- tooltips: a "?" beside every control, click for a speech bubble ----------
-        GameObject tipBubble;
-
-        void AddTooltips(Dictionary<string, string> tips)
-        {
-            if (window == null) return;
-            foreach (KeyValuePair<string, string> kv in tips)
-            {
-                Transform ctl = FindDeep(window.transform, kv.Key);
-                if (ctl == null || ctl.Find("TipBtn") != null) continue;
-                GameObject go = new GameObject("TipBtn", typeof(RectTransform), typeof(CanvasRenderer), typeof(Image), typeof(Button));
-                go.GetComponent<Image>().color = new Color(0.22f, 0.30f, 0.55f, 0.95f);
-                RectTransform rt = go.GetComponent<RectTransform>();
-                rt.SetParent(ctl, false);
-                // sliders: sit just LEFT of the track (the corner spot is under the handle);
-                // everything else: top-right corner chip
-                bool leftSide = kv.Key.StartsWith("Slider_");
-                Vector2 a = leftSide ? new Vector2(0f, 1f) : new Vector2(1f, 1f);
-                rt.anchorMin = a; rt.anchorMax = a; rt.pivot = new Vector2(1f, 1f);
-                rt.sizeDelta = new Vector2(13f, 13f);
-                rt.anchoredPosition = leftSide ? new Vector2(-5f, -1f) : new Vector2(0f, 0f);
-                go.transform.SetAsLastSibling();
-                GameObject tg = new GameObject("T", typeof(RectTransform), typeof(CanvasRenderer), typeof(Text));
-                Text t = tg.GetComponent<Text>();
-                t.text = "?"; t.font = Resources.GetBuiltinResource<Font>("LegacyRuntime.ttf");
-                t.fontSize = 10; t.fontStyle = FontStyle.Bold; t.color = Color.white;
-                t.alignment = TextAnchor.MiddleCenter;
-                RectTransform trt = tg.GetComponent<RectTransform>();
-                trt.SetParent(go.transform, false);
-                trt.anchorMin = Vector2.zero; trt.anchorMax = Vector2.one;
-                trt.offsetMin = Vector2.zero; trt.offsetMax = Vector2.zero;
-                Transform ctlCap = ctl; string txtCap = kv.Value;
-                go.GetComponent<Button>().onClick.AddListener(() => ShowTip(ctlCap, txtCap));
-            }
-        }
-
-        Transform tipOwner;
-        float tipIdleT;
-
-        void ShowTip(Transform near, string txt)
-        {
-            if (tipBubble != null)
-            {
-                bool same = tipOwner == near;
-                Destroy(tipBubble); tipBubble = null; tipOwner = null;
-                if (same) return;   // clicking the same ? again just closes it
-            }
-            tipOwner = near; tipIdleT = 0f;
-            const float w = 280f;
-            float h = 40f + 13f * Mathf.Ceil(txt.Length / 44f);
-            tipBubble = new GameObject("TipBubble", typeof(RectTransform), typeof(CanvasRenderer), typeof(Image));
-            RectTransform rt = tipBubble.GetComponent<RectTransform>();
-            rt.SetParent(window.transform, false);
-            rt.pivot = new Vector2(0.5f, 0f);
-            rt.sizeDelta = new Vector2(w, h);
-            tipBubble.GetComponent<Image>().color = new Color(0.16f, 0.15f, 0.24f, 0.99f);
-            rt.position = near.position;              // same canvas: world snap, then nudge up
-            rt.anchoredPosition += new Vector2(0f, 14f);
-            // keep the bubble inside the window horizontally
-            float half = ((RectTransform)window.transform).sizeDelta.x * 0.5f;
-            Vector2 ap = rt.anchoredPosition;
-            ap.x = Mathf.Clamp(ap.x, -half + w * 0.5f + 4f, half - w * 0.5f - 4f);
-            rt.anchoredPosition = ap;
-            tipBubble.transform.SetAsLastSibling();
-
-            GameObject tg = new GameObject("Txt", typeof(RectTransform), typeof(CanvasRenderer), typeof(Text));
-            Text t = tg.GetComponent<Text>();
-            t.text = txt; t.font = Resources.GetBuiltinResource<Font>("LegacyRuntime.ttf");
-            t.fontSize = 11; t.color = Color.white; t.alignment = TextAnchor.UpperLeft;
-            t.horizontalOverflow = HorizontalWrapMode.Wrap; t.verticalOverflow = VerticalWrapMode.Overflow;
-            RectTransform trt = tg.GetComponent<RectTransform>();
-            trt.SetParent(tipBubble.transform, false);
-            trt.anchorMin = Vector2.zero; trt.anchorMax = Vector2.one;
-            trt.offsetMin = new Vector2(8f, 6f); trt.offsetMax = new Vector2(-8f, -6f);
-
-            GameObject cb = new GameObject("X", typeof(RectTransform), typeof(CanvasRenderer), typeof(Image), typeof(Button));
-            cb.GetComponent<Image>().color = new Color(1f, 1f, 1f, 0.10f);
-            RectTransform crt2 = cb.GetComponent<RectTransform>();
-            crt2.SetParent(tipBubble.transform, false);
-            crt2.anchorMin = new Vector2(1f, 1f); crt2.anchorMax = new Vector2(1f, 1f); crt2.pivot = new Vector2(1f, 1f);
-            crt2.sizeDelta = new Vector2(16f, 16f);
-            GameObject xg = new GameObject("T", typeof(RectTransform), typeof(CanvasRenderer), typeof(Text));
-            Text xt = xg.GetComponent<Text>();
-            xt.text = "×"; xt.font = Resources.GetBuiltinResource<Font>("LegacyRuntime.ttf");
-            xt.fontSize = 12; xt.color = Color.white; xt.alignment = TextAnchor.MiddleCenter;
-            RectTransform xrt = xg.GetComponent<RectTransform>();
-            xrt.SetParent(cb.transform, false);
-            xrt.anchorMin = Vector2.zero; xrt.anchorMax = Vector2.one; xrt.offsetMin = Vector2.zero; xrt.offsetMax = Vector2.zero;
-            cb.GetComponent<Button>().onClick.AddListener(() => { Destroy(tipBubble); tipBubble = null; });
-        }
-
         static void ForceCaption(Dropdown dd)
         {
             if (dd == null || dd.options.Count == 0) return;
@@ -2018,298 +2554,17 @@ namespace SoftBodySuite
                 cap.horizontalOverflow = HorizontalWrapMode.Overflow;
             }
         }
+        void SetButtonCaption(string name, string caption)
+        {
+            Button b = FindControl<Button>(name);
+            Text t = b != null ? b.GetComponentInChildren<Text>(true) : null;
+            if (t != null) t.text = caption;
+        }
+
         void WireButton(string name, UnityEngine.Events.UnityAction act)
         {
             Button b = FindControl<Button>(name);
             if (b != null) b.onClick.AddListener(act);
-        }
-
-        // ---------------- collapsible sections ----------------
-        // The window is one long list of rows, so sections are found at runtime: a "Hdr_*"
-        // label starts one and everything until the next belongs to it. The header becomes a
-        // button with a little triangle, and sections that simply switch off at zero also get
-        // a tick box, which remembers the slider values it zeroed so they come back untouched.
-        class UiSection
-        {
-            public string label;
-            public Text hdr;
-            public Toggle onBox;
-            public RectTransform boxRt;
-            public readonly List<RectTransform> rows = new List<RectTransform>();
-            public readonly List<float> rowY = new List<float>();
-            public readonly List<string> keys = new List<string>();
-            public readonly Dictionary<string, float> muted = new Dictionary<string, float>();
-            public float hdrY, height;
-            public bool open = false;
-            public string baseText = "";   // label without the open/closed marker
-            public UiSection parent;       // tree menu: shown only while the parent is open
-            public float span;             // header-to-next-header distance, for hiding
-        }
-        readonly List<UiSection> sections = new List<UiSection>();
-        RectTransform sectionContent;
-        float sectionContentH;
-
-        // sections that mean "off" when their sliders sit at zero: these get a tick box
-        // "" for a normal section; otherwise which stage this section switches on and off.
-        // The three plugin sections and Clothes get a real on/off tick rather than the
-        // slider-zeroing kind, so turning one off actually stops that stage running.
-        static string SectionStage(string label)
-        {
-            string l = label.ToLowerInvariant();
-            // the field family: only its Master header switches the stage; the effect
-            // sub-sections under it keep their own slider ticks
-            if (l.StartsWith("field")) return l.Contains("master") ? "field" : "";
-            if (l.Contains("wobble")) return "wobble";
-            if (l.Contains("jell")) return "jello";
-            if (l.Contains("clothes")) return "cloth";
-            if (l.Contains("squish")) return "squish";
-            return "";
-        }
-
-        bool StageOn(string stage)
-        {
-            if (config == null || config.settings == null) return true;
-            if (stage == "wobble") return config.settings.wobble.enabled;
-            if (stage == "jello") return config.settings.jello.enabled;
-            if (stage == "squish") return config.settings.squish.enabled;
-            if (stage == "cloth") return config.settings.cloth.enabled;
-            if (stage == "field") return config.settings.field.enabled;
-            return true;
-        }
-
-        void SetStageOn(string stage, bool on)
-        {
-            if (config == null || config.settings == null) return;
-            if (stage == "wobble") config.settings.wobble.enabled = on;
-            else if (stage == "jello") config.settings.jello.enabled = on;
-            else if (stage == "squish") config.settings.squish.enabled = on;
-            else if (stage == "cloth") config.settings.cloth.enabled = on;
-            else if (stage == "field") config.settings.field.enabled = on;
-        }
-
-        static bool SectionCanMute(string label)
-        {
-            if (SectionStage(label).Length > 0) return true;
-            string l = label.ToLowerInvariant();
-            return l.Contains("boost") || l.Contains("slap") || l.Contains("clothes")
-                || l.Contains("seam") || l.Contains("wave") || l.Contains("jiggle mode")
-                || l.Contains("surface") || l.Contains("advanced") || l.Contains("clip");
-        }
-
-        void BuildSections()
-        {
-            sections.Clear();
-            if (window == null) return;
-            Transform content = FindDeep(window.transform, "Content");
-            if (content == null) return;
-            sectionContent = content as RectTransform;
-            if (sectionContent != null) sectionContentH = sectionContent.sizeDelta.y;
-
-            List<RectTransform> kids = new List<RectTransform>();
-            for (int i = 0; i < content.childCount; i++)
-            {
-                RectTransform rt = content.GetChild(i) as RectTransform;
-                if (rt != null) kids.Add(rt);
-            }
-            // visual order: anchoredPosition y runs negative downwards
-            kids.Sort(delegate (RectTransform a, RectTransform b)
-            { return b.anchoredPosition.y.CompareTo(a.anchoredPosition.y); });
-
-            UiSection cur = null;
-            for (int i = 0; i < kids.Count; i++)
-            {
-                RectTransform rt = kids[i];
-                if (rt.name.StartsWith("Hdr_"))
-                {
-                    cur = new UiSection();
-                    cur.label = rt.name.Substring(4);
-                    cur.hdr = rt.GetComponent<Text>();
-                    cur.hdrY = rt.anchoredPosition.y;
-                    sections.Add(cur);
-                    continue;
-                }
-                if (cur == null) continue;   // rows above the first header stay put
-                cur.rows.Add(rt);
-                cur.rowY.Add(rt.anchoredPosition.y);
-                if (rt.name.StartsWith("Slider_")) cur.keys.Add(rt.name.Substring(7));
-            }
-
-            // TREE: every "Field ..." section is a child of "Field · Master", so the whole
-            // field stage folds down to one line until it is wanted.
-            UiSection master = null;
-            for (int s = 0; s < sections.Count; s++)
-                if (sections[s].label.StartsWith("Field") && sections[s].label.Contains("Master")) master = sections[s];
-            if (master != null)
-                for (int s = 0; s < sections.Count; s++)
-                {
-                    UiSection sec = sections[s];
-                    if (sec == master || !sec.label.StartsWith("Field")) continue;
-                    sec.parent = master;
-                    if (sec.hdr != null)   // indent children so the tree reads as a tree
-                    {
-                        RectTransform h = sec.hdr.rectTransform;
-                        h.anchoredPosition = new Vector2(h.anchoredPosition.x + 14f, h.anchoredPosition.y);
-                    }
-                }
-            for (int s = 0; s < sections.Count; s++)
-                sections[s].span = (s + 1 < sections.Count) ? sections[s].hdrY - sections[s + 1].hdrY : 0f;
-
-            for (int s = 0; s < sections.Count; s++)
-            {
-                UiSection sec = sections[s];
-                float bottom = sec.hdrY;
-                for (int r = 0; r < sec.rows.Count; r++)
-                {
-                    float b = sec.rowY[r] - sec.rows[r].rect.height;
-                    if (b < bottom) bottom = b;
-                }
-                sec.height = sec.hdrY - bottom;
-
-                if (sec.hdr != null)
-                {
-                    UiSection captured = sec;
-                    Button btn = sec.hdr.gameObject.GetComponent<Button>();
-                    if (btn == null) btn = sec.hdr.gameObject.AddComponent<Button>();
-                    btn.transition = Selectable.Transition.None;
-                    btn.onClick.AddListener(delegate { ToggleSection(captured); });
-                    sec.baseText = sec.hdr.text;
-                    sec.hdr.text = Marker(sec.open) + sec.baseText;
-                }
-                if (SectionCanMute(sec.label) && sec.keys.Count > 0) MakeSectionBox(sec);
-            }
-            RelayoutSections();
-        }
-
-        void MakeSectionBox(UiSection sec)
-        {
-            if (sec.hdr == null || sectionContent == null) return;
-            GameObject go = new GameObject("SecOn_" + sec.label,
-                typeof(RectTransform), typeof(CanvasRenderer), typeof(Image), typeof(Toggle));
-            RectTransform rt = go.GetComponent<RectTransform>();
-            rt.SetParent(sectionContent, false);
-            rt.anchorMin = new Vector2(0f, 1f);
-            rt.anchorMax = new Vector2(0f, 1f);
-            rt.pivot = new Vector2(0f, 1f);
-            rt.sizeDelta = new Vector2(16f, 16f);
-            RectTransform hrt = sec.hdr.rectTransform;
-            rt.anchoredPosition = new Vector2(hrt.anchoredPosition.x + hrt.rect.width - 22f,
-                                              hrt.anchoredPosition.y - 2f);
-            Image bg = go.GetComponent<Image>();
-            bg.color = new Color(1f, 1f, 1f, 0.22f);
-
-            GameObject ck = new GameObject("Check", typeof(RectTransform), typeof(CanvasRenderer), typeof(Image));
-            RectTransform crt = ck.GetComponent<RectTransform>();
-            crt.SetParent(rt, false);
-            crt.anchorMin = new Vector2(0.18f, 0.18f);
-            crt.anchorMax = new Vector2(0.82f, 0.82f);
-            crt.offsetMin = Vector2.zero; crt.offsetMax = Vector2.zero;
-            ck.GetComponent<Image>().color = new Color(0.55f, 1f, 0.65f, 1f);
-
-            Toggle t = go.GetComponent<Toggle>();
-            t.targetGraphic = bg;
-            t.graphic = ck.GetComponent<Image>();
-            t.isOn = !SectionIsZero(sec);   // unticked when it is already doing nothing
-            sec.onBox = t;
-            sec.boxRt = rt;
-            UiSection captured = sec;
-            t.onValueChanged.AddListener(delegate (bool on) { SetSectionOn(captured, on); });
-
-            sec.rows.Add(rt);
-            sec.rowY.Add(rt.anchoredPosition.y);
-        }
-
-        bool SectionIsZero(UiSection sec)
-        {
-            string stage = SectionStage(sec.label);
-            if (stage.Length > 0) return !StageOn(stage);
-            for (int i = 0; i < sec.keys.Count; i++)
-            {
-                Slider s;
-                if (sliders.TryGetValue(sec.keys[i], out s) && s != null && Mathf.Abs(s.value) > 0.0001f)
-                    return false;
-            }
-            return true;
-        }
-
-        void SetSectionOn(UiSection sec, bool on)
-        {
-            if (suppress) return;
-            string stage = SectionStage(sec.label);
-            if (stage.Length > 0)
-            {
-                SetStageOn(stage, on);
-                SetStatus(sec.label.Trim() + (on ? " on" : " off"));
-                return;   // the sliders keep their values; the stage just stops running
-            }
-            if (!on)
-            {
-                sec.muted.Clear();
-                for (int i = 0; i < sec.keys.Count; i++)
-                {
-                    Slider s;
-                    if (!sliders.TryGetValue(sec.keys[i], out s) || s == null) continue;
-                    sec.muted[sec.keys[i]] = s.value;
-                    s.value = Mathf.Clamp(0f, s.minValue, s.maxValue);
-                }
-                SetStatus(sec.label.Trim() + " turned off");
-            }
-            else
-            {
-                foreach (KeyValuePair<string, float> kv in sec.muted)
-                {
-                    Slider s;
-                    if (sliders.TryGetValue(kv.Key, out s) && s != null) s.value = kv.Value;
-                }
-                sec.muted.Clear();
-                SetStatus(sec.label.Trim() + " back on");
-            }
-        }
-
-        static string Marker(bool open) { return open ? "[-] " : "[+] "; }
-
-        void ToggleSection(UiSection sec)
-        {
-            sec.open = !sec.open;
-            if (sec.hdr != null) sec.hdr.text = Marker(sec.open) + sec.baseText;
-
-            RelayoutSections();
-        }
-
-        // rows keep their built positions; a shut section just pulls everything below it up
-        void RelayoutSections()
-        {
-            float shift = 0f;
-            for (int s = 0; s < sections.Count; s++)
-            {
-                UiSection sec = sections[s];
-                // a child of a closed parent is hidden outright: header, rows, tick box
-                if (sec.parent != null && !sec.parent.open)
-                {
-                    if (sec.hdr != null && sec.hdr.gameObject.activeSelf) sec.hdr.gameObject.SetActive(false);
-                    for (int r = 0; r < sec.rows.Count; r++)
-                        if (sec.rows[r] != null && sec.rows[r].gameObject.activeSelf) sec.rows[r].gameObject.SetActive(false);
-                    shift += sec.span > 0f ? sec.span : (sec.height + 24f);
-                    continue;
-                }
-                if (sec.hdr != null && !sec.hdr.gameObject.activeSelf) sec.hdr.gameObject.SetActive(true);
-                if (sec.hdr != null)
-                {
-                    RectTransform h = sec.hdr.rectTransform;
-                    h.anchoredPosition = new Vector2(h.anchoredPosition.x, sec.hdrY + shift);
-                }
-                for (int r = 0; r < sec.rows.Count; r++)
-                {
-                    RectTransform rt = sec.rows[r];
-                    if (rt == null) continue;
-                    bool vis = sec.open || rt == sec.boxRt;   // the tick box stays visible
-                    if (rt.gameObject.activeSelf != vis) rt.gameObject.SetActive(vis);
-                    if (vis) rt.anchoredPosition = new Vector2(rt.anchoredPosition.x, sec.rowY[r] + shift);
-                }
-                if (!sec.open) shift += Mathf.Max(0f, sec.height - 24f);
-            }
-            if (sectionContent != null)
-                sectionContent.sizeDelta = new Vector2(sectionContent.sizeDelta.x,
-                    Mathf.Max(60f, sectionContentH - shift));
         }
 
         T FindControl<T>(string name) where T : Component
@@ -2375,6 +2630,7 @@ namespace SoftBodySuite
             suppress = false;
             RefreshRegionList();
             RefreshGroupList();
+            RefreshGarmentUi();
         }
 
         string MeshNameAt(int index)
@@ -2394,6 +2650,7 @@ namespace SoftBodySuite
             for (int m = 0; m < config.meshes.Count; m++) if (config.meshes[m].mesh == nm) selMesh = config.meshes[m];
             for (int p = 0; p < proxies.Count; p++) if (proxies[p].cfg == selMesh) selProxy = proxies[p];
             selRegion = (selMesh != null && selMesh.regions.Count > 0) ? selMesh.regions[0] : null;
+            ApplyOverlayToSel();   // the heat map follows the mesh that is selected
             CloseApplyPanel();   // its source/target lists are stale now
             RefreshRegionList(); RefreshGroupList(); PushRegionToUI();
         }
@@ -2410,12 +2667,12 @@ namespace SoftBodySuite
             if (sm.regions.Count == 0) { SuiteRegion r = new SuiteRegion(); r.name = "region 1"; sm.regions.Add(r); }
             selMesh = sm; selRegion = sm.regions[0];
             Rebind(); RefreshMeshList(); PushRegionToUI();
-            SetStatus("squish enabled on '" + nm + "': paint a region, then Save");
+            SetStatus("squish enabled on '" + nm + "'. Paint a region, then Save");
         }
 
         void OnDisableMesh()
         {
-            if (selMesh == null) return;
+            if (selMesh == null) { SetStatus("squish is not enabled on this mesh"); return; }
             selMesh.enabled = false;
             Rebind(); RefreshMeshList();
             SetStatus("squish disabled on '" + selMesh.mesh + "'");
@@ -2452,7 +2709,7 @@ namespace SoftBodySuite
             SuiteRegion r = new SuiteRegion(); r.name = "region " + (selMesh.regions.Count + 1);
             selMesh.regions.Add(r); selRegion = r;
             Rebind(); RefreshRegionList();
-            SetStatus("added '" + r.name + "': paint weights or select from a bone group");
+            SetStatus("added '" + r.name + "'. Paint weights or select from a bone group");
         }
 
         void OnRemoveRegion()
@@ -2465,6 +2722,9 @@ namespace SoftBodySuite
             Rebind(); RefreshRegionList();
             SetStatus("removed region '" + nm + "'");
         }
+
+        SuiteRegion mutedFor;
+        float lightT;
 
         void PushRegionToUI()
         {
@@ -2489,6 +2749,12 @@ namespace SoftBodySuite
             }
             PushFieldTogglesToUI();
             suppress = false;
+            if (mutedFor != selRegion)   // values a light zeroed belong to the region they came from
+            {
+                mutedFor = selRegion;
+                for (int i = 0; i < sections.Count; i++) sections[i].muted.Clear();
+            }
+            RefreshSectionTicks();   // the lights show this region, not the one before
             RefreshColliderList();
         }
 
@@ -2512,7 +2778,11 @@ namespace SoftBodySuite
                 refBoneOptions.AddRange(bones);
                 suppress = true;
                 refBoneDropdown.ClearOptions(); refBoneDropdown.AddOptions(refBoneOptions);
-                refBoneDropdown.value = 0; refBoneDropdown.RefreshShownValue();
+                int rsel = 0;
+                if (selRegion != null)
+                    for (int i = 1; i < refBoneOptions.Count; i++)
+                        if (refBoneOptions[i] == selRegion.refBone) { rsel = i; break; }
+                refBoneDropdown.value = rsel; refBoneDropdown.RefreshShownValue();   // the list is rebuilt here, so show the region's own choice
                 suppress = false;
             }
             groupSel.Clear();
@@ -2529,7 +2799,7 @@ namespace SoftBodySuite
 
         void OpenGroupPanel()
         {
-            if (selProxy == null || selRegion == null) { SetStatus("select a mesh + region first"); return; }
+            if (selProxy == null || selRegion == null) { SetStatus("select a mesh and a region first"); return; }
             if (groupPanel != null) { Destroy(groupPanel); groupPanel = null; return; }
             BuildGroupPanel();
         }
@@ -2537,9 +2807,9 @@ namespace SoftBodySuite
         void BuildGroupPanel()
         {
             List<string> bones = selProxy.BoneNamesWithWeights();
-            if (bones.Count == 0) { SetStatus("mesh has no skinned bones?"); return; }
+            if (bones.Count == 0) { SetStatus("This mesh has no bones to pick from."); return; }
             float w = 320f, rowH = 22f, pad = 10f;
-            int visRows = Mathf.Min(bones.Count, 24);
+            int visRows = FitRows(bones.Count, 66f + rowH + 46f, rowH, 24);
             float vpH = visRows * rowH;
             float h = 66f + rowH + vpH + 46f;
 
@@ -2549,7 +2819,7 @@ namespace SoftBodySuite
             prt.anchorMin = prt.anchorMax = new Vector2(0.5f, 0.5f);
             prt.pivot = new Vector2(0.5f, 0.5f);
             prt.sizeDelta = new Vector2(w, h);
-            prt.anchoredPosition = new Vector2(-260f, 0f);
+            prt.anchoredPosition = ClampPanelPos(new Vector2(-260f, 0f), h);
             groupPanel.GetComponent<Image>().color = new Color(0.10f, 0.09f, 0.14f, 0.98f);
             groupPanel.AddComponent<SquishWindowDrag>();
             groupPanel.transform.SetAsLastSibling();
@@ -2557,14 +2827,14 @@ namespace SoftBodySuite
 
             float y = pad;
             RtText("Title", "Pick vertex groups for '" + selRegion.name + "'", pad, y, w - 2 * pad, 20f, 13, FontStyle.Bold); y += 24f;
-            RtText("Sub", "Union of ticked groups" + (groupChildren ? " + their child bones" : "")
-                + (bones.Count > visRows ? ": scroll for all " + bones.Count : ""), pad, y, w - 2 * pad, 16f, 10, FontStyle.Italic); y += 20f;
+            RtText("Sub", "All ticked groups are used" + (groupChildren ? ", plus the bones under them" : "")
+                + (bones.Count > visRows ? ". Scroll to see all " + bones.Count : ""), pad, y, w - 2 * pad, 16f, 10, FontStyle.Italic); y += 20f;
 
             float half = (w - 2 * pad - 6f) / 2f;
             RtButton("All", "All", pad, y, half, rowH, () => { groupSel.Clear(); for (int i = 0; i < bones.Count; i++) groupSel.Add(bones[i]); SaveGroupScroll(); RebuildGroupPanel(); });
             RtButton("None", "None", pad + half + 6f, y, half, rowH, () => { groupSel.Clear(); SaveGroupScroll(); RebuildGroupPanel(); }); y += rowH + 4f;
 
-            // scrollable bone list (mouse wheel / drag): EVERY skinned bone, no cap
+            // scrollable bone list (mouse wheel or drag), every skinned bone
             GameObject vp = new GameObject("VP", typeof(RectTransform), typeof(CanvasRenderer), typeof(Image), typeof(RectMask2D));
             RectTransform vprt = vp.GetComponent<RectTransform>();
             vprt.SetParent(groupPanel.transform, false);
@@ -2592,14 +2862,14 @@ namespace SoftBodySuite
             {
                 string nm = bones[i];
                 bool on = groupSel.Contains(nm);
-                RtButton("G_" + nm, (on ? "[x] " : "[ ] ") + nm, 0f, i * rowH, w - 2 * pad, rowH,
-                    () => { if (!groupSel.Remove(nm)) groupSel.Add(nm); SaveGroupScroll(); RebuildGroupPanel(); },
-                    on ? new Color(0.65f, 1f, 0.65f, 1f) : Color.white);
+                RtTick("G_" + nm, nm, 0f, i * rowH, w - 2 * pad, rowH, on,
+                    () => { if (!groupSel.Remove(nm)) groupSel.Add(nm); SaveGroupScroll(); RebuildGroupPanel(); }, false);
             }
             rtParent = groupPanel;
             y += vpH + 6f;
-            RtButton("Sel", "Select (" + groupSel.Count + " groups)", pad, y, half, 30f, OnGroupsApply, new Color(0.7f, 1f, 0.7f, 1f));
-            RtButton("Cls", "Close", pad + half + 6f, y, half, 30f, () => { Destroy(groupPanel); groupPanel = null; });
+            // Select gets the whole row: the X in the top-right corner closes the panel now
+            RtButton("Sel", "Select (" + groupSel.Count + " groups)", pad, y, w - 2 * pad, 30f, OnGroupsApply, new Color(0.7f, 1f, 0.7f, 1f));
+            PanelCloseX(groupPanel, () => { Destroy(groupPanel); groupPanel = null; });
 
             // restore where the user was scrolled before this click's rebuild
             if (bones.Count > visRows) sr.verticalNormalizedPosition = Mathf.Clamp01(groupScrollPos);
@@ -2613,11 +2883,11 @@ namespace SoftBodySuite
             PushUndo(selRegion);
             lastGroupPick = new List<string>(groupSel);
             selRegion.srcBones = new List<string>(lastGroupPick);   // consumers filter cloth by these
-            MeshProxy.SelectFromBonesOn(selProxy.smr, selRegion, lastGroupPick, groupThreshold, groupChildren);
+            MeshProxy.SelectFromBoneGroups(selProxy.smr, selRegion, lastGroupPick, groupThreshold, groupChildren);
             AfterWeightEdit(selRegion);
             Destroy(groupPanel); groupPanel = null;
-            SetStatus("region '" + selRegion.name + "' = " + lastGroupPick.Count + " group(s)"
-                + (groupChildren ? " + children" : "") + " (" + selRegion.vertIndex.Count + " verts)");
+            SetStatus("Region '" + selRegion.name + "' now uses " + lastGroupPick.Count + " group(s)"
+                + (groupChildren ? " and the bones under them" : "") + " (" + selRegion.vertIndex.Count + " points painted): " + MeshProxy.lastPickReport);
         }
 
         void OnClearWeights()
@@ -2630,11 +2900,11 @@ namespace SoftBodySuite
         }
 
         // Scale the region's paint so its strongest vert is 1, keeping the shape. A region
-        // picked from bone weights can top out far below 1 (Nami's thighs: 0.19), and every
+        // picked from bone weights can top out far below 1 (thighs at 0.19, for example), and every
         // stage multiplies by the paint, so such a region barely moves at any setting.
         void OnNormalizeWeights()
         {
-            if (selRegion == null) { SetStatus("select a mesh + region first"); return; }
+            if (selRegion == null) { SetStatus("select a mesh and a region first"); return; }
             float mx = 0f;
             for (int i = 0; i < selRegion.weight.Count; i++) if (selRegion.weight[i] > mx) mx = selRegion.weight[i];
             if (mx <= 1e-4f) { SetStatus("nothing painted to normalize"); return; }
@@ -2690,6 +2960,7 @@ namespace SoftBodySuite
             if (p.field != null) CopyStageParams(p.field, dst.field);
             if (dst.field != null) dst.field.ripplePoints = keepPts != null ? keepPts : new List<int>();
             dst.gravityPoseOnly = p.gravityPoseOnly;
+            dst.Sync();   // the stage blocks mirror that flag
         }
 
         static void RestoreBlocks(SuiteRegion dst, string json)
@@ -2749,17 +3020,7 @@ namespace SoftBodySuite
             for (int i = 0; i < names.Length; i++) if (FindDeep(window.transform, names[i]) != null) found++;
             Debug.Log("[SfxField] region presets UI: " + found + "/" + names.Length + " controls found, "
                 + regPresets.presets.Count + " saved region preset(s)");
-            AddTooltips(new Dictionary<string, string>
-            {
-                { "Dropdown_RegPreset", "Saved region presets: a region's whole tuning (wobble, jell-o, squish and field settings). Pick one, then Apply." },
-                { "Input_RegPresetName", "Name for a new region preset. Empty = overwrite the one picked above." },
-                { "Button_RegPresetSave", "Save the selected region's settings as a region preset. Paint, colliders and picked ripple points are not included." },
-                { "Button_RegPresetApply", "Put the picked region preset's settings onto the selected region. Its paint and colliders stay. Undo works." },
-                { "Button_RegPresetDelete", "Delete the picked region preset." },
-                { "Dropdown_CopyRegion", "Another region (any mesh) to copy settings from." },
-                { "Button_CopyRegion", "Copy every setting from the region picked on the left into the selected region. Paint and colliders stay. Undo works." },
-                { "Button_NormalizeWeights", "Raise this region's paint so its strongest spot is 100%, keeping the shape. Use it when a region barely moves at any setting (bone-picked paint can top out near 20%)." },
-            });
+            AddTooltips(SuiteTips.All());
             RefreshRegPresetList(null);
             RefreshCopyRegionList();
             try
@@ -2923,12 +3184,12 @@ namespace SoftBodySuite
 
         void OnBlurWeights()
         {
-            if (selProxy == null || selRegion == null) { SetStatus("select a mesh + region first"); return; }
+            if (selProxy == null || selRegion == null) { SetStatus("select a mesh and a region first"); return; }
             if (selRegion.vertIndex.Count == 0) { SetStatus("nothing painted to blur"); return; }
             PushUndo(selRegion);
             selProxy.BlurRegion(selRegion, 0.6f);
             AfterWeightEdit(selRegion);
-            SetStatus("blurred (" + selRegion.vertIndex.Count + " verts): click again for more");
+            SetStatus("blurred (" + selRegion.vertIndex.Count + " points). Click again for more");
         }
 
         // ---------- colliders ----------
@@ -2958,12 +3219,13 @@ namespace SoftBodySuite
                 bone = colBoneDropdown.options[colBoneDropdown.value].text;
             if (string.IsNullOrEmpty(bone) && colBoneInput != null) bone = colBoneInput.text.Trim();
             if (string.IsNullOrEmpty(bone)) { SetStatus("pick a bone in the dropdown first"); return; }
-            float rad = 0.05f;
-            if (colRadiusInput != null) float.TryParse(colRadiusInput.text, NumberStyles.Float, CultureInfo.InvariantCulture, out rad);
+            float rad = 0.015f;   // what the empty box hints at
+            float parsed;
+            if (colRadiusInput != null && float.TryParse(colRadiusInput.text, NumberStyles.Float, CultureInfo.InvariantCulture, out parsed)) rad = parsed;
             SquishCollider c = new SquishCollider(); c.bone = bone; c.radius = Mathf.Max(0.005f, rad);
             selRegion.colliders.Add(c);
             RebindSel(); RefreshColliderList();
-            SetStatus("collider '" + bone + "' added: Save to keep");
+            SetStatus("collider '" + bone + "' added. Save to keep");
         }
 
         // Add the mesh currently shown in the Mesh dropdown as a WHOLE-MESH collider for
@@ -2978,13 +3240,13 @@ namespace SoftBodySuite
             if (nm == "(all meshes)") nm = "*";   // one collider entry covering EVERY skinned mesh
             else if (string.IsNullOrEmpty(nm) || nm.StartsWith("(")) { SetStatus("pick a collider mesh in the dropdown"); return; }
             float rad = 0.015f;
-            if (colRadiusInput != null && colRadiusInput.text.Length > 0)
-                float.TryParse(colRadiusInput.text, NumberStyles.Float, CultureInfo.InvariantCulture, out rad);
+            float parsedM;
+            if (colRadiusInput != null && float.TryParse(colRadiusInput.text, NumberStyles.Float, CultureInfo.InvariantCulture, out parsedM)) rad = parsedM;
             SquishCollider c = new SquishCollider();
             c.mesh = nm; c.radius = Mathf.Clamp(rad, 0.004f, 0.1f);
             selRegion.colliders.Add(c);
             Rebind(); RefreshColliderList();
-            SetStatus("mesh collider '" + nm + "' added (r=" + c.radius.ToString("0.000") + "): Save to keep");
+            SetStatus("mesh collider '" + nm + "' added (r=" + c.radius.ToString("0.000") + "). Save to keep");
         }
 
         void OnRemoveCollider()
@@ -2993,6 +3255,192 @@ namespace SoftBodySuite
             int i = Mathf.Clamp(colliderDropdown.value, 0, selRegion.colliders.Count - 1);
             selRegion.colliders.RemoveAt(i);
             RebindSel(); RefreshColliderList();
+        }
+
+        // ==================== sim cage view ====================
+        // One switch for both cages: the jell-o cage (blue to red) and the field cages (green to
+        // yellow). The proxies read the static flags every frame, so the view survives a rebind,
+        // a rebuilt cage, a stage swap and a new avatar; this only flips the flags and reports.
+        bool cageWasBuilding;
+        float cageWatchAt;
+
+        void OnShowCage()
+        {
+            try
+            {
+                bool on = !JelloProxy.showCage;
+                JelloProxy.showCage = on;
+                FieldProxy.showCage = on;
+                cageWasBuilding = CageBuildingNow();
+                SetStatus(CageReport());
+            }
+            catch (Exception e) { SetStatus("cage view failed: " + e.Message); }
+        }
+
+        bool CageBuildingNow()
+        {
+            for (int i = 0; i < jelProxies.Count; i++)
+                if (jelProxies[i] != null && jelProxies[i].Alive && jelProxies[i].CageBuilding) return true;
+            for (int i = 0; i < fldProxies.Count; i++)
+                if (fldProxies[i] != null && fldProxies[i].Alive && fldProxies[i].CagesBuilding > 0) return true;
+            return false;
+        }
+
+        string CageReport()
+        {
+            if (!JelloProxy.showCage) return "sim cage view OFF";
+            SuiteSettings st = config != null ? config.settings : null;
+            if (st == null || boundAvatar == null || jelProxies.Count == 0)
+                return "sim cage view ON, but no mesh is bound yet (it shows up once one is)";
+            int jPts = 0, jBuild = 0, jAlive = 0;
+            for (int i = 0; i < jelProxies.Count; i++)
+            {
+                JelloProxy jp = jelProxies[i];
+                if (jp == null || !jp.Alive) continue;
+                jAlive++; jPts += jp.CagePoints; if (jp.CageBuilding) jBuild++;
+            }
+            string j;
+            if (st.jello.useRemesh <= 0.5f) j = "Jell-o has no cage (it simulates the body directly, tick 'Simulate on a remeshed cage')";
+            else if (jBuild > 0) j = "Jell-o cage still building";
+            else if (jPts > 0) j = "Jell-o cage (blue to red) " + jPts + " points" + (st.jello.enabled ? "" : ", Jell-o stage is off");
+            else j = "Jell-o has no cage (no painted region with Jell-o on)";
+            int fPts = 0, fBuild = 0, fRegions = 0;
+            for (int i = 0; i < fldProxies.Count; i++)
+            {
+                FieldProxy fp = fldProxies[i];
+                if (fp == null || !fp.Alive) continue;
+                fPts += fp.CagePoints; fBuild += fp.CagesBuilding; fRegions += fp.RegionCount;
+            }
+            string f;
+            if (!st.field.enabled) f = "Field stage is off, so no Field cage";
+            else if (fRegions == 0) f = "Field has no painted region";
+            else if (fBuild > 0) f = "Field cage still building" + (fPts > 0 ? " (" + fPts + " points ready)" : "");
+            else if (fPts > 0) f = "Field cage (green to yellow) " + fPts + " points";
+            else f = "Field has no cage";
+            return "sim cage view ON: " + j + "; " + f;
+        }
+
+        // once the cages finish building, say what is on screen now
+        void CageWatch()
+        {
+            if (!JelloProxy.showCage || Time.unscaledTime < cageWatchAt) return;
+            cageWatchAt = Time.unscaledTime + 0.5f;
+            bool b = CageBuildingNow();
+            if (cageWasBuilding && !b) SetStatus(CageReport());
+            cageWasBuilding = b;
+        }
+
+        // ==================== sharpness view ====================
+        // Red = sharp or jagged points on the finished body, blue = smooth. The jell-o proxy
+        // draws it from the last stage's output (see the frame loop); the flag lives here so
+        // a rebind, a preset or a new avatar gets the view back on its own.
+        bool sharpOn;
+
+        void OnSharpOverlay()
+        {
+            try
+            {
+                sharpOn = !sharpOn;
+                if (!sharpOn)
+                    for (int i = 0; i < jelProxies.Count; i++)
+                        if (jelProxies[i] != null) jelProxies[i].SetSharp(false);
+                SetStatus(sharpOn ? "sharpness view ON: red = sharp or jagged, blue = smooth (the finished body)"
+                                  : "sharpness view off");
+            }
+            catch (Exception e) { SetStatus("sharpness view failed: " + e.Message); }
+        }
+
+        // ==================== Hide meshes: the clothes-follow skip list ====================
+        // settings.hiddenMeshes is read by the jell-o stage: a listed mesh is never picked up
+        // by "Move the clothes onto the body", and one already followed is let go. Nothing is
+        // hidden on screen (Pose Studio's Hide Mesh does that), and nothing here fights it.
+        GameObject hidePanel;
+        ScrollRect hideScroll;
+        float hideScrollPos = 1f;
+        Vector2 hidePos = new Vector2(-300f, 0f);
+
+        void OnHideMeshes()
+        {
+            try
+            {
+                if (hidePanel != null) { CloseHidePanel(); return; }
+                BuildHidePanel();
+            }
+            catch (Exception e) { SetStatus("mesh list failed: " + e.Message); }
+        }
+
+        void CloseHidePanel()
+        {
+            if (hidePanel == null) return;
+            hidePos = hidePanel.GetComponent<RectTransform>().anchoredPosition;
+            Destroy(hidePanel); hidePanel = null;
+        }
+
+        void RebuildHidePanel()
+        {
+            if (hidePanel == null) return;
+            if (hideScroll != null) hideScrollPos = hideScroll.verticalNormalizedPosition;
+            CloseHidePanel();
+            BuildHidePanel();
+        }
+
+        void ToggleHiddenMesh(string name)
+        {
+            if (config == null || config.settings == null) return;
+            if (config.settings.hiddenMeshes == null) config.settings.hiddenMeshes = new List<string>();
+            bool was = config.settings.hiddenMeshes.Remove(name);
+            if (!was) config.settings.hiddenMeshes.Add(name);
+            RebuildHidePanel();
+            SetStatus("'" + name + "': " + (was ? "the clothes follow it again" : "the clothes follow now skips it") + ". Press Save to keep it.");
+        }
+
+        void BuildHidePanel()
+        {
+            if (window == null || config == null || config.settings == null) return;
+            if (config.settings.hiddenMeshes == null) config.settings.hiddenMeshes = new List<string>();
+            List<string> skip = config.settings.hiddenMeshes;
+            List<GarmentRow> rows = GarmentRows();
+            // listed names this avatar does not have stay in the list, so they can be cleared
+            HashSet<string> have = new HashSet<string>();
+            for (int i = 0; i < rows.Count; i++) have.Add(rows[i].key);
+            List<GarmentRow> extra = new List<GarmentRow>();
+            for (int i = 0; i < skip.Count; i++)
+                if (!string.IsNullOrEmpty(skip[i]) && have.Add(skip[i]))
+                {
+                    GarmentRow g = new GarmentRow();
+                    g.key = skip[i]; g.onAvatar = false; g.label = skip[i] + "  (not on this avatar)";
+                    extra.Add(g);
+                }
+            rows.AddRange(extra);
+
+            float w = 440f, rowH = 24f, step = 28f, pad = 10f;
+            int visRows = FitRows(rows.Count, 106f, step, 16);
+            float vpH = visRows * step;
+            float h = 96f + vpH + 10f;
+            hidePanel = MakeMgrPanel("SoftBodyHideList", w, h, hidePos);
+            rtParent = hidePanel;
+            float y = pad;
+            RtText("Title", "Meshes the clothes follow skips", pad, y, w - 2 * pad, 20f, 13, FontStyle.Bold); y += 22f;
+            RtText("Sub", "Lit = the clothes follow leaves this mesh alone. It does not hide anything on screen: use Pose Studio's Hide Mesh for that.",
+                pad, y, w - 2 * pad, 30f, 10, FontStyle.Italic); y += 34f;
+            RtText("Count", skip.Count + " listed", pad, y, w - 2 * pad, 16f, 10, FontStyle.Normal); y += 20f;
+
+            ScrollRect sr;
+            GameObject ct = MakeMgrList(hidePanel, pad, y, w - 2 * pad, vpH, Mathf.Max(1, rows.Count) * step, out sr);
+            hideScroll = sr;
+            rtParent = ct;
+            if (rows.Count == 0) RtText("None", "no skinned meshes on this avatar yet", 4f, 0f, w - 2 * pad, rowH, 11, FontStyle.Italic);
+            for (int i = 0; i < rows.Count; i++)
+            {
+                string key = rows[i].key;
+                bool on = skip.Contains(key);
+                float ry = i * step;
+                RtTick("H_" + i, rows[i].label, 0f, ry, w - 2 * pad, rowH, on,
+                    delegate { ToggleHiddenMesh(key); }, !rows[i].onAvatar);
+            }
+            rtParent = hidePanel;
+            PanelCloseX(hidePanel, CloseHidePanel);
+            if (rows.Count > visRows) sr.verticalNormalizedPosition = Mathf.Clamp01(hideScrollPos);
         }
 
         // ==================== native bone physics override ====================
@@ -3124,12 +3572,15 @@ namespace SoftBodySuite
         float applyRadius = 0.03f;     // surface-transfer projection radius (metres)
         float applyBoneShare = 0.10f;  // auto mode: min share of the region's total skin weight
         bool applyAllRegions = false;  // copy every region on this mesh, not just the selected one
+        ScrollRect applyScroll;
+        float applyScrollPos = 1f;     // 1 = top; kept across the rebuild after each click
 
         void OpenApplyPanel()
         {
             // destroy-toggle FIRST so the button can always close a stale panel
             if (applyPanel != null) { Destroy(applyPanel); applyPanel = null; return; }
-            if (selMesh == null || selRegion == null) { SetStatus("select a mesh + region first"); return; }
+            if (selMesh == null || selRegion == null) { SetStatus("select a mesh and a region first"); return; }
+            applyScrollPos = 1f;
             BuildApplyPanel();
         }
 
@@ -3139,9 +3590,9 @@ namespace SoftBodySuite
         {
             if (window == null) return;
             // selection can die while the panel is open (mesh switch, region delete, reload)
-            // and every option click rebuilds: bail safely instead of NRE-ing mid-build
+            // and every option click rebuilds, so bail out here instead of failing half way
             if (selMesh == null || selRegion == null)
-            { CloseApplyPanel(); SetStatus("apply panel closed: select a mesh + region first"); return; }
+            { CloseApplyPanel(); SetStatus("Copy panel closed. Select a mesh and a region first."); return; }
             SkinnedMeshRenderer[] rends = boundAvatar != null
                 ? boundAvatar.GetComponentsInChildren<SkinnedMeshRenderer>(true) : new SkinnedMeshRenderer[0];
 
@@ -3149,11 +3600,15 @@ namespace SoftBodySuite
             for (int i = 0; i < rends.Length; i++)
                 if (rends[i] != null && rends[i].name != selMesh.mesh) targets.Add(rends[i].name);
             // ticks remembered from another source mesh may no longer be valid targets
-            // (the SOURCE itself must never be in here: src==dst would wipe its paint)
+            // (the SOURCE itself must never be in here: copying onto itself would wipe its paint)
             applySel.RemoveWhere(delegate(string n) { return !targets.Contains(n); });
 
             float w = 340f, rowH = 24f, pad = 10f;
-            float h = 284f + targets.Count * rowH;
+            // everything above and below the mesh list always shows; only the list scrolls
+            const float topH = 234f, botH = 48f;
+            int visRows = FitRows(targets.Count, topH + botH, rowH, 24);
+            float vpH = visRows * rowH;
+            float h = topH + vpH + botH;
 
             applyPanel = new GameObject("SquishApplyPanel", typeof(RectTransform), typeof(CanvasRenderer), typeof(Image));
             RectTransform prt = applyPanel.GetComponent<RectTransform>();
@@ -3161,7 +3616,7 @@ namespace SoftBodySuite
             prt.anchorMin = prt.anchorMax = new Vector2(0.5f, 0.5f);
             prt.pivot = new Vector2(0.5f, 0.5f);
             prt.sizeDelta = new Vector2(w, h);
-            prt.anchoredPosition = new Vector2(240f, 0f);
+            prt.anchoredPosition = ClampPanelPos(new Vector2(240f, 0f), h);
             Image bg = applyPanel.GetComponent<Image>();
             bg.color = new Color(0.10f, 0.09f, 0.14f, 0.98f);
             applyPanel.AddComponent<SquishWindowDrag>();
@@ -3169,33 +3624,33 @@ namespace SoftBodySuite
             rtParent = applyPanel;
 
             float y = pad;
-            RtText("Title", "Copy " + (applyAllRegions ? "ALL regions" : "region '" + selRegion.name + "'") + " to other meshes",
+            RtText("Title", "Copy " + (applyAllRegions ? "all regions" : "region '" + selRegion.name + "'") + " to other meshes",
                 pad, y, w - 2 * pad, 20f, 13, FontStyle.Bold); y += 26f;
 
             RtButton("M2", (applyMethod == 2 ? "(o)" : "( )") + " Auto: same bones as the painted area", pad, y, w - 2 * pad, rowH,
                 () => { applyMethod = 2; RebuildApply(); }); y += rowH + 2f;
-            RtButton("M0", (applyMethod == 0 ? "(o)" : "( )") + " By bone group (current Group pick)", pad, y, w - 2 * pad, rowH,
+            RtButton("M0", (applyMethod == 0 ? "(o)" : "( )") + " By vertex group (the groups you last picked)", pad, y, w - 2 * pad, rowH,
                 () => { applyMethod = 0; applyAllRegions = false; RebuildApply(); }); y += rowH + 2f;
-            RtButton("M1", (applyMethod == 1 ? "(o)" : "( )") + " By surface transfer (project painted area)", pad, y, w - 2 * pad, rowH,
+            RtButton("M1", (applyMethod == 1 ? "(o)" : "( )") + " By surface (paint goes to whatever lies close by)", pad, y, w - 2 * pad, rowH,
                 () => { applyMethod = 1; RebuildApply(); }); y += rowH + 8f;
 
-            RtButton("AllReg", applyMethod == 0
-                ? "[ ] Copy ALL regions: n/a for the group-pick method"
-                : (applyAllRegions ? "[x] " : "[ ] ") + "Copy ALL regions of this mesh (" + selMesh.regions.Count + ")",
-                pad, y, w - 2 * pad, rowH,
+            RtTick("AllReg", applyMethod == 0
+                ? "Copy all regions (not with By vertex group)"
+                : "Copy all regions of this mesh (" + selMesh.regions.Count + ")",
+                pad, y, w - 2 * pad, rowH, applyMethod != 0 && applyAllRegions,
                 () =>
                 {
-                    if (applyMethod == 0) { SetStatus("one group pick can't fill several regions: use Auto or surface transfer"); return; }
+                    if (applyMethod == 0) { SetStatus("By vertex group can only fill one region. Use Auto or By surface for all regions."); return; }
                     applyAllRegions = !applyAllRegions; RebuildApply();
-                }); y += rowH + 2f;
+                }, applyMethod == 0); y += rowH + 2f;
 
-            RtText("LblRad", "Projection radius (surface):", pad, y + 4f, 170f, 18f, 11, FontStyle.Normal);
+            RtText("LblRad", "How far to search (surface):", pad, y + 4f, 170f, 18f, 11, FontStyle.Normal);
             RtButton("RadDn", "-", pad + 178f, y, 26f, rowH, () => { applyRadius = Mathf.Max(0.005f, applyRadius * 0.75f); RebuildApply(); });
             RtText("RadV", applyRadius.ToString("0.000") + " m", pad + 210f, y + 4f, 60f, 18f, 11, FontStyle.Bold);
             RtButton("RadUp", "+", pad + 274f, y, 26f, rowH, () => { applyRadius = Mathf.Min(0.3f, applyRadius * 1.3333f); RebuildApply(); });
             y += rowH + 2f;
 
-            RtText("LblShare", "Auto-bone weight share ≥", pad, y + 4f, 170f, 18f, 11, FontStyle.Normal);
+            RtText("LblShare", "Auto: bone share at least", pad, y + 4f, 170f, 18f, 11, FontStyle.Normal);
             RtButton("ShDn", "-", pad + 178f, y, 26f, rowH, () => { applyBoneShare = Mathf.Max(0.02f, applyBoneShare - 0.02f); RebuildApply(); });
             RtText("ShV", Mathf.RoundToInt(applyBoneShare * 100f) + " %", pad + 210f, y + 4f, 60f, 18f, 11, FontStyle.Bold);
             RtButton("ShUp", "+", pad + 274f, y, 26f, rowH, () => { applyBoneShare = Mathf.Min(0.6f, applyBoneShare + 0.02f); RebuildApply(); });
@@ -3205,20 +3660,35 @@ namespace SoftBodySuite
             RtButton("All", "All meshes", pad, y, half, rowH, () => { applySel.Clear(); for (int i = 0; i < targets.Count; i++) applySel.Add(targets[i]); RebuildApply(); });
             RtButton("None", "None", pad + half + 6f, y, half, rowH, () => { applySel.Clear(); RebuildApply(); }); y += rowH + 6f;
 
+            ScrollRect asr;
+            GameObject act = MakeMgrList(applyPanel, pad, y, w - 2 * pad, vpH, Mathf.Max(1, targets.Count) * rowH, out asr);
+            applyScroll = asr;
+            rtParent = act;
+            if (targets.Count == 0) RtText("None", "no other meshes on this avatar", 4f, 0f, w - 2 * pad, rowH, 11, FontStyle.Italic);
             for (int i = 0; i < targets.Count; i++)
             {
                 string nm = targets[i];
                 bool on = applySel.Contains(nm);
-                RtButton("T_" + nm, (on ? "[x] " : "[ ] ") + nm, pad, y, w - 2 * pad, rowH,
-                    () => { if (!applySel.Remove(nm)) applySel.Add(nm); RebuildApply(); },
-                    on ? new Color(0.65f, 1f, 0.65f, 1f) : Color.white); y += rowH;
+                RtTick("T_" + nm, nm, 0f, i * rowH, w - 2 * pad, rowH, on,
+                    () => { if (!applySel.Remove(nm)) applySel.Add(nm); RebuildApply(); }, false);
             }
-            y += 8f;
-            RtButton("Apply", "Apply (" + applySel.Count + ")", pad, y, half, 30f, OnApplyMulti, new Color(0.7f, 1f, 0.7f, 1f));
-            RtButton("Cancel", "Close", pad + half + 6f, y, half, 30f, () => { Destroy(applyPanel); applyPanel = null; });
+            rtParent = applyPanel;
+            y += vpH + 8f;
+            // Apply gets the whole row: the X in the top-right corner closes the panel now
+            RtButton("Apply", "Apply (" + applySel.Count + ")", pad, y, w - 2 * pad, 30f, OnApplyMulti, new Color(0.7f, 1f, 0.7f, 1f));
+            PanelCloseX(applyPanel, () => { Destroy(applyPanel); applyPanel = null; });
+            if (targets.Count > visRows) asr.verticalNormalizedPosition = Mathf.Clamp01(applyScrollPos);
         }
 
-        void RebuildApply() { if (applyPanel != null) { Destroy(applyPanel); applyPanel = null; } BuildApplyPanel(); }
+        void RebuildApply()
+        {
+            if (applyPanel != null)
+            {
+                if (applyScroll != null) applyScrollPos = applyScroll.verticalNormalizedPosition;
+                Destroy(applyPanel); applyPanel = null;
+            }
+            BuildApplyPanel();
+        }
 
 
         // ==================== preset + auto-load manager windows ====================
@@ -3267,7 +3737,7 @@ namespace SoftBodySuite
             prt.anchorMin = prt.anchorMax = new Vector2(0.5f, 0.5f);
             prt.pivot = new Vector2(0.5f, 0.5f);
             prt.sizeDelta = new Vector2(w, h);
-            prt.anchoredPosition = pos;
+            prt.anchoredPosition = ClampPanelPos(pos, h);
             p.GetComponent<Image>().color = new Color(0.10f, 0.09f, 0.14f, 0.98f);
             p.AddComponent<SquishWindowDrag>();
             p.transform.SetAsLastSibling();
@@ -3366,9 +3836,9 @@ namespace SoftBodySuite
             EnsurePresets();
             List<string> names = PresetNames();
             float w = 380f, rowH = 26f, step = 30f, pad = 10f;
-            int visRows = Mathf.Clamp(names.Count, 1, 14);
+            int visRows = FitRows(names.Count, 76f, step, 14);
             float vpH = visRows * step;
-            float h = 66f + vpH + 48f;
+            float h = 66f + vpH + 10f;   // no bottom Close row any more: the X closes it
             presetMgrPanel = MakeMgrPanel("SoftBodyPresetMgr", w, h, presetMgrPos);
             rtParent = presetMgrPanel;
 
@@ -3399,8 +3869,7 @@ namespace SoftBodySuite
                     sure ? new Color(1f, 0.55f, 0.55f, 1f) : Color.white);
             }
             rtParent = presetMgrPanel;
-            y += vpH + 10f;
-            RtButton("Cls", "Close", pad, y, w - 2 * pad, 28f, ClosePresetMgr);
+            PanelCloseX(presetMgrPanel, ClosePresetMgr);
             if (names.Count > visRows) sr.verticalNormalizedPosition = Mathf.Clamp01(presetMgrScrollPos);
         }
 
@@ -3476,9 +3945,9 @@ namespace SoftBodySuite
             List<string> pnames = PresetNames();
             List<PresetRule> rules = presets.rules;
             float w = 480f, rowH = 26f, step = 46f, pad = 10f;
-            int visRows = Mathf.Clamp(rules.Count, 1, 10);
+            int visRows = FitRows(rules.Count, 100f, step, 10);
             float vpH = visRows * step;
-            float h = 90f + vpH + 48f;
+            float h = 90f + vpH + 10f;   // no bottom Close row any more: the X closes it
             ruleMgrPanel = MakeMgrPanel("SoftBodyRuleMgr", w, h, ruleMgrPos);
             rtParent = ruleMgrPanel;
 
@@ -3505,9 +3974,8 @@ namespace SoftBodySuite
                 bool missing = !presets.presets.ContainsKey(r.preset);
                 bool sure = ReferenceEquals(pendingRuleDelete, r);
                 float x = 0f;
-                RtButton("E_" + i, r.enabled ? "[x]" : "[ ]", x, ry, onW, rowH,
-                    delegate { if (!RuleLive(r)) return; r.enabled = !r.enabled; SaveRules(); },
-                    r.enabled ? new Color(0.65f, 1f, 0.65f, 1f) : Color.white);
+                RtTick("E_" + i, "", x, ry, onW, rowH, r.enabled,
+                    delegate { if (!RuleLive(r)) return; r.enabled = !r.enabled; SaveRules(); }, false);
                 x += onW + gap;
                 RtInput("K_" + i, r.key, x, ry, keyW, rowH, delegate (string v) { EditRuleKey(r, v); });
                 x += keyW + gap;
@@ -3523,14 +3991,13 @@ namespace SoftBodySuite
                         else { pendingRuleDelete = r; RebuildRuleMgr(); }
                     },
                     sure ? new Color(1f, 0.55f, 0.55f, 1f) : Color.white);
-                string note = inert ? "never matches: VNyan's placeholder name. Edit it or delete it."
+                string note = inert ? "never matches: this is VNyan's placeholder name. Edit it or delete it."
                             : (r.fuzzy ? "name includes the text" : "this exact model only");
-                if (!inert && !string.IsNullOrEmpty(r.note)) note += "; " + r.note;
+                if (!inert && !string.IsNullOrEmpty(r.note)) note += " (" + r.note + ")";
                 RtText("Note_" + i, note, onW + gap, ry + rowH + 1f, cw - onW - gap, 14f, 9, FontStyle.Italic);
             }
             rtParent = ruleMgrPanel;
-            y += vpH + 10f;
-            RtButton("Cls", "Close", pad, y, w - 2 * pad, 28f, CloseRuleMgr);
+            PanelCloseX(ruleMgrPanel, CloseRuleMgr);
             if (rules.Count > visRows) sr.verticalNormalizedPosition = Mathf.Clamp01(ruleMgrScrollPos);
         }
 
@@ -3540,7 +4007,7 @@ namespace SoftBodySuite
             RebuildRuleMgr();
         }
 
-        // editing the text always makes it a "name includes" rule: that is what it means
+        // editing the text always makes it a "name includes" rule, that is what it means
         bool RuleLive(PresetRule r)
         {
             if (presets != null && presets.rules.Contains(r)) return true;
@@ -3591,7 +4058,8 @@ namespace SoftBodySuite
             t.text = text; t.font = Resources.GetBuiltinResource<Font>("LegacyRuntime.ttf");
             t.fontSize = size; t.fontStyle = style; t.color = Color.white;
             t.alignment = TextAnchor.MiddleLeft;
-            t.horizontalOverflow = HorizontalWrapMode.Overflow; t.verticalOverflow = VerticalWrapMode.Overflow;
+            t.horizontalOverflow = h > 22f ? HorizontalWrapMode.Wrap : HorizontalWrapMode.Overflow;   // a tall row is a wrapped note
+            t.verticalOverflow = VerticalWrapMode.Overflow;
             RectTransform rt = go.GetComponent<RectTransform>();
             rt.SetParent(rtParent.transform, false);
             rt.anchorMin = rt.anchorMax = new Vector2(0f, 1f); rt.pivot = new Vector2(0f, 1f);
@@ -3646,6 +4114,8 @@ namespace SoftBodySuite
             CopyStageParams(src.wobble, dst.wobble);
             CopyStageParams(src.jello, dst.jello);
             CopyStageParams(src.squish, dst.squish);
+            CopyStageParams(src.field, dst.field);
+            dst.field.ripplePoints = new List<int>();   // picked points are vertex numbers of the source mesh
             dst.colliders = new List<SquishCollider>();
             for (int i = 0; i < src.colliders.Count; i++)
             {
@@ -3668,7 +4138,7 @@ namespace SoftBodySuite
             if (srcs.Count == 0) { SetStatus("no regions on this mesh"); return; }
 
             if (applyMethod == 0 && lastGroupPick.Count == 0)
-            { SetStatus("bone-group method: pick vertex groups on the source region first"); return; }
+            { SetStatus("By vertex group needs groups picked on the source region first (Pick vertex groups)."); return; }
 
             // per-source-region precompute: world samples (projection) / derived bones (auto)
             List<List<Vector4>> samplesPer = new List<List<Vector4>>();
@@ -3717,7 +4187,7 @@ namespace SoftBodySuite
                     // only overwritten when the method actually found vertices there
                     SuiteRegion trial = new SuiteRegion();
                     if (applyMethod == 0)
-                        MeshProxy.SelectFromBonesOn(target, trial, lastGroupPick, groupThreshold, groupChildren);
+                        MeshProxy.SelectFromBoneGroups(target, trial, lastGroupPick, groupThreshold, groupChildren);
                     else if (applyMethod == 2)
                         MeshProxy.SelectFromBonesOn(target, trial, bonesPer[s], groupThreshold, false);
                     else
@@ -3750,7 +4220,7 @@ namespace SoftBodySuite
             // Wobble/Jello region mirror (2 s mtime watch) and their cage rebuilds
             if (anyApplied) SaveConfig();
             string msg = "applied " + (applyAllRegions ? srcs.Count + " region(s)" : "'" + selRegion.name + "'")
-                + " → " + report + " verts";
+                + " to " + report + " painted points";
             if (skipped.Length > 0) msg += " (skipped empty: " + skipped + ")";
             if (applyMethod == 2 && bonesPer.Count > 0 && bonesPer[0] != null && bonesPer[0].Count > 0)
             {
@@ -3759,13 +4229,28 @@ namespace SoftBodySuite
                 if (bonesPer[0].Count > 4) bl += " +" + (bonesPer[0].Count - 4);
                 msg += " [bones: " + bl + "]";
             }
-            SetStatus(msg + (anyApplied ? ": saved (mirrors to Wobble/Jello in ~2 s)" : ""));
+            SetStatus(msg + (anyApplied ? ". Saved, and it reaches Wobble and Jell-o in about 2 seconds." : ""));
         }
 
         // ==================== config IO ====================
+        void ReloadFromDisk()
+        {
+            try
+            {
+                LoadConfig(); Rebind(); RefreshMeshList();
+                PushSettingsToUI();   // every slider and tick shows the file's values, not the ones from before
+                PushRegionToUI();
+                RefreshSectionTicks();
+                SetStatus(loadFailed ? "the settings file could not be read: started from defaults, a copy of the file was kept next to it"
+                                     : "reloaded from disk");
+            }
+            catch (Exception e) { SetStatus("reload failed: " + e.Message); }
+        }
+
         void LoadConfig()
         {
             configPath = savePath;
+            loadFailed = false;
             try
             {
                 bool migrated;
@@ -3802,10 +4287,14 @@ namespace SoftBodySuite
             catch (Exception e)
             {
                 Debug.LogWarning("[SoftBody] config load failed: " + e.Message);
+                loadFailed = true;
+                // the next save would overwrite the unreadable file with defaults: keep a copy first
+                try { if (File.Exists(savePath)) File.Copy(savePath, savePath + ".bad-" + DateTime.Now.ToString("yyyyMMdd-HHmmss"), true); }
+                catch (Exception) { }
                 config = new SquishConfig();
             }
-            // reloading replaces every region object: snapshots referencing the old ones are dead
-            undoStack.Clear(); redoStack.Clear();
+            // reloading replaces every region object, so snapshots referencing the old ones are dead
+            undoStack.Clear(); redoStack.Clear(); pUndo.Clear(); pRedo.Clear();
             selMesh = null; selRegion = null;
         }
 
@@ -3814,7 +4303,10 @@ namespace SoftBodySuite
             try
             {
                 config.Sync();
-                File.WriteAllText(savePath, JsonConvert.SerializeObject(config, Formatting.Indented));
+                // write beside it, then swap it in, so a crash mid-write cannot leave a half file
+                string tmp = savePath + ".tmp";
+                File.WriteAllText(tmp, JsonConvert.SerializeObject(config, Formatting.Indented));
+                if (File.Exists(savePath)) File.Replace(tmp, savePath, null); else File.Move(tmp, savePath);
                 configPath = savePath;
                 SetStatus("saved to " + savePath);
                 Debug.Log("[SoftBody] Saved to " + savePath);

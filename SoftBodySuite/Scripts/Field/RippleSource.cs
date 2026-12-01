@@ -37,6 +37,20 @@ namespace SoftBodySuite.Field
         int cachedN;
         bool warnedNoField;
 
+        // For each event slot, the nodes its field reaches, sorted into BandBuckets bins by
+        // distance (a counting sort, done once when the event starts). The ring only touches
+        // the nodes whose distance is within a few widths of the front, so each frame visits
+        // those bins instead of every node of the cage. Every node still goes through the
+        // same tests as before; the bins only decide which ones are looked at.
+        const int BandBuckets = 64;
+        int[][] evOrder;       // node indices, bin by bin
+        int[][] evBStart;      // BandBuckets + 1 offsets into evOrder
+        float[] evInvBw;       // bins per metre
+        bool[] evOdd;          // the field holds a negative or NaN distance: no bins, walk every node
+        int[] bFill;
+        // test hook: false walks every node, the old way
+        internal static bool UseBands = true;
+
         public override bool IsActive(FieldContext ctx)
         {
             if (ctx == null || ctx.p == null) return false;
@@ -71,6 +85,7 @@ namespace SoftBodySuite.Field
                 for (int i = 0; i < n; i++) dst[i] = src[i];
                 for (int i = n; i < dst.Length; i++) dst[i] = CageGeodesic.Unreached;
                 evNode[s] = e.originNode;
+                BuildBands(s);
             }
         }
 
@@ -143,9 +158,23 @@ namespace SoftBodySuite.Field
         // crest. The wavelet peaks at exactly 1 at u = 0, so Amplitude is metres.
         void WriteSingle(FieldContext ctx, DeformField f)
         {
-            SoftBodySuite.FieldRegion p = ctx.p;
             if (f.events == null) return;
+            if (CheckDue(f))
+            {
+                int n = ctx.n;
+                if (ckA == null || ckA.Length < n) { ckA = new Vector3[n]; ckB = new Vector3[n]; }
+                System.Array.Clear(ckA, 0, n); System.Array.Clear(ckB, 0, n);
+                WriteSingleInto(ctx, f, ckA, false);
+                WriteSingleInto(ctx, f, ckB, true);
+                CheckReport(n);
+            }
+            WriteSingleInto(ctx, f, f.dispWave, false);
+        }
 
+        // reference: true runs the walk as it was before the bins and the single exponential
+        void WriteSingleInto(FieldContext ctx, DeformField f, Vector3[] dw, bool reference)
+        {
+            SoftBodySuite.FieldRegion p = ctx.p;
             int n = ctx.n;
             float[] mask = ctx.mask;
             Vector3[] nrm = ctx.nrm;
@@ -158,6 +187,7 @@ namespace SoftBodySuite.Field
             float width = Mathf.Max(p.waveWidth * ws, 0.004f);    // ring thickness
             float range = Mathf.Max(p.waveRange * ws, 0.02f);     // how far it travels
             float invW = 1f / width;
+            bool banded = UseBands && !reference && range < CageGeodesic.Unreached * 0.5f;
 
             for (int s = 0; s < f.events.Length && s < DeformField.MaxEvents; s++)
             {
@@ -171,19 +201,159 @@ namespace SoftBodySuite.Field
                 if (front - range > 3f * width) continue;
 
                 float scale = amp * e.energy;
-                for (int i = 0; i < n; i++)
+                // Bins only for ordinary data. A NaN front (age) or a field with a negative or
+                // NaN distance goes through every node, as the plain loop always did.
+                bool useBins = banded && !evOdd[s] && !float.IsNaN(front);
+                // A node under a zero mask adds nothing, unless the wave itself is NaN or infinite:
+                // then the plain loop adds a NaN there too, and so does this one.
+                float fin = scale + dec + invW;
+                bool skipZero = useBins && !float.IsNaN(fin) && !float.IsInfinity(fin);
+                if (reference)
                 {
+                    for (int i = 0; i < n; i++)
+                    {
+                        float d = dist[i];
+                        if (d > range) continue;
+                        float u = (front - d) * invW;
+                        if (u < -3f || u > 3f) continue;          // wavelet is dead past 3 sigma
+                        float uu = u * u;
+                        float ricker = -(1f - 2f * uu) * Mathf.Exp(-uu);
+                        float w = ricker * scale * Mathf.Exp(-d * dec) * mask[i];
+                        if (w == 0f) continue;
+                        dw[i] += nrm[i] * w;
+                    }
+                    continue;
+                }
+
+                // The bins that can hold a node with |u| <= 3 and d <= range. The window is
+                // a little wider than the test below, so a rounding error can never drop a
+                // node; the exact tests then run on whatever the bins hand over.
+                int k0 = 0, k1 = n;
+                int[] ord = null;
+                if (useBins)
+                {
+                    float pad = 0.02f * width + 1e-5f;
+                    float dLo = front - 3f * width - pad;
+                    float dHi = front + 3f * width + pad;
+                    if (dHi > range) dHi = range;
+                    if (dHi < 0f) continue;
+                    if (dLo < 0f) dLo = 0f;
+                    float ib = evInvBw[s];
+                    int b0 = Bin(dLo, ib);
+                    int b1 = Bin(dHi, ib);
+                    ord = evOrder[s];
+                    int[] bs = evBStart[s];
+                    k0 = bs[b0]; k1 = bs[b1 + 1];
+                }
+                for (int q = k0; q < k1; q++)
+                {
+                    int i = useBins ? ord[q] : q;
+                    float m = mask[i];
+                    if (skipZero && m == 0f) continue;
                     float d = dist[i];
                     if (d > range) continue;
                     float u = (front - d) * invW;
                     if (u < -3f || u > 3f) continue;          // wavelet is dead past 3 sigma
                     float uu = u * u;
-                    float ricker = -(1f - 2f * uu) * Mathf.Exp(-uu);
-                    float w = ricker * scale * Mathf.Exp(-d * dec) * mask[i];
+                    // one exponential for the wavelet and the fade together
+                    float w = -(1f - 2f * uu) * Mathf.Exp(-uu - d * dec) * scale * m;
                     if (w == 0f) continue;
-                    f.AddDisp(i, nrm[i] * w, FieldAcc.Wave);
+                    Vector3 nv = nrm[i];
+                    Vector3 cur = dw[i];
+                    dw[i] = new Vector3(cur.x + nv.x * w, cur.y + nv.y * w, cur.z + nv.z * w);
                 }
             }
+        }
+
+        // Sorts the nodes the slot's field reaches into distance bins. Two passes over the
+        // nodes, no allocation.
+        void BuildBands(int s)
+        {
+            float[] d = evDist[s];
+            int n = d.Length;
+            int[] bs = evBStart[s];
+            float maxD = 0f;
+            bool odd = false;
+            for (int i = 0; i < n; i++)
+            {
+                float v = d[i];
+                if (!(v >= 0f)) odd = true;   // negative or NaN
+                if (v < CageGeodesic.Unreached && v > maxD) maxD = v;
+            }
+            evOdd[s] = odd;
+            if (odd) return;
+            float ib = maxD > 0f ? BandBuckets / maxD : 1f;
+            evInvBw[s] = ib;
+            System.Array.Clear(bs, 0, bs.Length);
+            for (int i = 0; i < n; i++)
+            {
+                float v = d[i];
+                if (!(v < CageGeodesic.Unreached)) continue;
+                int b = Bin(v, ib);
+                bs[b + 1]++;
+            }
+            for (int b = 0; b < BandBuckets; b++) bs[b + 1] += bs[b];
+            for (int b = 0; b < BandBuckets; b++) bFill[b] = bs[b];
+            int[] ord = evOrder[s];
+            for (int i = 0; i < n; i++)
+            {
+                float v = d[i];
+                if (!(v < CageGeodesic.Unreached)) continue;
+                int b = Bin(v, ib);
+                ord[bFill[b]++] = i;
+            }
+        }
+
+        // The bin of a distance: monotone in x, clamped to the table, and never an invalid
+        // index whatever x is (a plain (int) cast of a huge or NaN float is undefined).
+        static int Bin(float x, float ib)
+        {
+            float t = x * ib;
+            if (!(t < BandBuckets - 1)) return BandBuckets - 1;
+            if (t < 0f) return 0;
+            return (int)t;
+        }
+
+        // ---- self-check: the wave walk as it was against the one in use, each into its own
+        // empty buffer, on the same events. Due on the third frame with a live wave and then
+        // every 600th, the first 8 times.
+        static int rippleChecks, rippleSince;
+        // per thread: each Field mesh solves on its own thread, and two checks must not share buffers
+        [System.ThreadStatic] static Vector3[] ckA;
+        [System.ThreadStatic] static Vector3[] ckB;
+
+        static bool CheckDue(DeformField f)
+        {
+            if (rippleChecks >= 8) return false;
+            bool live = false;
+            for (int s = 0; s < f.events.Length && s < DeformField.MaxEvents; s++)
+                if (f.events[s].live && f.events[s].energy > 1e-4f) { live = true; break; }
+            if (!live) return false;
+            return ++rippleSince >= (rippleChecks == 0 ? 3 : 600);
+        }
+
+        static void CheckReport(int n)
+        {
+            rippleSince = 0; rippleChecks++;
+            int bad = 0; float largest = 0f;
+            for (int i = 0; i < n; i++)
+            {
+                bool d = Gap(ckA[i].x, ckB[i].x, ref largest) | Gap(ckA[i].y, ckB[i].y, ref largest)
+                       | Gap(ckA[i].z, ckB[i].z, ref largest);
+                if (d) bad++;
+            }
+            SoftBodySuite.Field.FieldDiag.Check("[SoftBody] pass2 check 'field ripple wave': " + bad + " of " + n
+                + " differ (largest " + largest.ToString("G6", System.Globalization.CultureInfo.InvariantCulture) + " m)");
+            if (rippleChecks >= 8) { ckA = null; ckB = null; }
+        }
+
+        static bool Gap(float a, float b, ref float largest)
+        {
+            if (a == b || (float.IsNaN(a) && float.IsNaN(b))) return false;
+            float d = Mathf.Abs(a - b);
+            if (float.IsNaN(d)) d = float.PositiveInfinity;
+            if (d > largest) largest = d;
+            return true;
         }
 
         void EnsureCache(int n)
@@ -193,9 +363,16 @@ namespace SoftBodySuite.Field
             evDist = new float[DeformField.MaxEvents][];
             evNode = new int[DeformField.MaxEvents];
             evAge = new float[DeformField.MaxEvents];
+            evOrder = new int[DeformField.MaxEvents][];
+            evBStart = new int[DeformField.MaxEvents][];
+            evInvBw = new float[DeformField.MaxEvents];
+            evOdd = new bool[DeformField.MaxEvents];
+            bFill = new int[BandBuckets];
             for (int s = 0; s < DeformField.MaxEvents; s++)
             {
                 evDist[s] = new float[n];
+                evOrder[s] = new int[n];
+                evBStart[s] = new int[BandBuckets + 1];
                 evNode[s] = -1;
                 evAge[s] = 0f;
             }
@@ -213,49 +390,96 @@ namespace SoftBodySuite.Field
             schema.AddSection(sec);
 
             schema.AddToggle(sec, "fx_ripple_on", "Ripple", false, GetOn, SetOn);
-            schema.Tooltip("fx_ripple_on", "Waves spreading out from an impact.");
+            schema.Tooltip("fx_ripple_on",
+                "On: a touch or a jolt sends waves across the skin from where it starts. Off: no waves. Needs "
+                + "Amplitude above 0 and at least one start switched on below. Works together with: Impact "
+                + "Sensitivity and Motion Sensitivity (Field \u00b7 Impulse), which set how strong the waves are.");
 
             schema.AddToggle(sec, "fx_rip_outer", "Start: outermost point (on a jolt)", true, GetOuter, SetOuter);
-            schema.Tooltip("fx_rip_outer", "When she jolts or stops, the flesh claps out at its outermost point on the far side of the move, and the wave runs across from there.");
+            schema.Tooltip("fx_rip_outer",
+                "On: when she jolts or stops, a wave starts at the outermost point of the flesh, on the side "
+                + "it swings toward, and runs across. Off: jolts start no wave from there. Works together with: "
+                + "Motion Sensitivity (Field \u00b7 Impulse): it does nothing while that is 0.");
             schema.AddToggle(sec, "fx_rip_touch", "Start: where it's touched", true, GetTouch, SetTouch);
-            schema.Tooltip("fx_rip_touch", "When a collider first touches the flesh, a wave starts at the touch point.");
+            schema.Tooltip("fx_rip_touch",
+                "On: the moment a collider first touches the flesh, a wave starts at the touch point. Off: "
+                + "touching starts no wave. The wave is stronger with a faster touch. Works together with: "
+                + "Impact Sensitivity (Field \u00b7 Impulse): at 0 no wave starts.");
             schema.AddToggle(sec, "fx_rip_nip", "Start: nipples (auto-detect)", false, GetNip, SetNip);
-            schema.Tooltip("fx_rip_nip", "Waves start at the nipples, on a jolt or a touch. Found from the breast bones, or from the shape when there are none. Pink dots show where they landed while picking or while colliders are shown.");
+            schema.Tooltip("fx_rip_nip",
+                "On: waves also start at the nipples, on a jolt or a touch. They are found from the breast "
+                + "bones, or from the shape when there are none. Pink dots show where they landed while picking "
+                + "or while colliders are shown. Off: no start there.");
             schema.AddToggle(sec, "fx_rip_pick", "Start: my picked points", false, GetPick, SetPick);
-            schema.Tooltip("fx_rip_pick", "Waves start at the points you picked with the button below, on a jolt or a touch.");
+            schema.Tooltip("fx_rip_pick",
+                "On: waves also start at the points you picked with the pick button below, on a jolt or a "
+                + "touch. Off: picked points are kept but not used. Needs at least one picked point.");
             schema.AddButton(sec, "fx_ripplepick", "Pick ripple points (click the body)");
-            schema.Tooltip("fx_ripplepick", "Press, then click on the body to add a start point (up to 6 per region). Click a dot again to remove it. Press again when done. Cyan dots = your points, pink = the found nipples.");
+            schema.Tooltip("fx_ripplepick",
+                "Press, then click the body to add a wave start point, up to 6 per region. Click a dot again "
+                + "to remove it. Press again when done. Paint mode switches off while picking, and the Field "
+                + "stage must be on for the mesh. Cyan dots are yours, pink dots are the found nipples.");
             schema.AddButton(sec, "fx_rippleclear", "Clear picked points (this region)");
-            schema.Tooltip("fx_rippleclear", "Removes every picked ripple point from the selected region.");
+            schema.Tooltip("fx_rippleclear",
+                "Removes every picked ripple point from the selected region. The points only start waves "
+                + "while Start: my picked points is on.");
 
             schema.AddSlider(sec, "fx_ripplemode", "Wave Mode", 0f, 1f, 1f, GetMode, SetMode)
                   .wholeNumbers = true;
             schema.Tooltip("fx_ripplemode",
-                "0 = a continuous train of waves while the contact lasts. 1 = one expanding ring per impact, which is what a slap actually looks like.");
+                "0 = a steady stream of waves while something touches the flesh. 1 = one expanding ring per "
+                + "hit, which is what a slap looks like. Frequency only works in mode 0, and Wave Width and "
+                + "Wave Range only in mode 1.");
 
             schema.AddSlider(sec, "fx_rippleamp", "Amplitude", 0f, 5f, 0.23f, GetAmp, SetAmp);
-            schema.Tooltip("fx_rippleamp", "Wave height along the normal, as a fraction of the painted region's own radius.");
+            schema.Tooltip("fx_rippleamp",
+                "How tall the waves are, as a fraction of the painted region's radius. 0.23 is a bit under a "
+                + "quarter, about 2 cm on a region with a 10 cm radius. Higher: bigger waves. 0 = no waves. Too "
+                + "high: the skin folds through itself. Works together with: Impact Sensitivity (Field \u00b7 "
+                + "Impulse), which scales every wave.");
 
             schema.AddSlider(sec, "fx_ripplefreq", "Frequency", 0f, 100f, 8f, GetFreq, SetFreq);
-            schema.Tooltip("fx_ripplefreq", "Waves per metre of distance from the contact. Train mode only.");
+            schema.Tooltip("fx_ripplefreq",
+                "Wave Mode 0 only: how many waves fit along the skin. Higher: tighter, closer waves. Lower: "
+                + "wide, lazy waves. 0 = the whole region pulses together instead of rippling. Does nothing in "
+                + "Wave Mode 1.");
 
             schema.AddSlider(sec, "fx_ripplespeed", "Wave Speed", -20f, 20f, 3f, GetSpeed, SetSpeed);
-            schema.Tooltip("fx_ripplespeed", "How fast the wave crosses the flesh, in region sizes per second. 2 to 4 reads as a wave; much faster looks like the whole ball pulsing.");
+            schema.Tooltip("fx_ripplespeed",
+                "How fast the wave crosses the flesh, in region sizes per second. 3 crosses the region in "
+                + "under a second. Much faster looks like the whole region pulsing. In Wave Mode 1, 0 or below "
+                + "shows no travelling wave. In Wave Mode 0 it is how fast the pattern slides, and below 0 it "
+                + "runs inward.");
 
             schema.AddSlider(sec, "fx_rippledecay", "Decay", 0f, 10f, 0.8f, GetDecay, SetDecay);
-            schema.Tooltip("fx_rippledecay", "How much the wave fades as it travels, per region size. Low = it reaches the opposite side.");
+            schema.Tooltip("fx_rippledecay",
+                "How fast the wave fades as it travels. Higher: it dies out close to where it started. Lower: "
+                + "it reaches the far side. 0 = no fading. Measured per region size, so big and small regions "
+                + "behave alike.");
 
             schema.AddSlider(sec, "fx_wavewidth", "Wave Width", 0.02f, 0.5f, 0.10f, GetWidth, SetWidth);
-            schema.Tooltip("fx_wavewidth", "Thickness of the travelling ring, as a fraction of the painted region's size. Small = a thin wave of flesh.");
+            schema.Tooltip("fx_wavewidth",
+                "Wave Mode 1 only: how thick the travelling ring is, as a fraction of the painted region's "
+                + "size. Smaller: a thin, sharp ring. Larger: a broad, soft swell. Does nothing in Wave Mode 0.");
 
             schema.AddSlider(sec, "fx_waverange", "Wave Range", 0.05f, 4f, 2.2f, GetRange, SetRange);
-            schema.Tooltip("fx_waverange", "How far the ring travels, as a fraction of the painted region's size. About 2 reaches the opposite side.");
+            schema.Tooltip("fx_waverange",
+                "Wave Mode 1 only: how far the ring travels before it stops, as a multiple of the region's "
+                + "radius. About 2 reaches the opposite side. Lower: the wave stops short. Does nothing in Wave "
+                + "Mode 0.");
 
             schema.AddSlider(sec, "fx_dentdepth", "Dent Depth", 0f, 2f, 1f, GetDent, SetDent);
-            schema.Tooltip("fx_dentdepth", "Depth of the static footprint the collider presses in.");
+            schema.Tooltip("fx_dentdepth",
+                "How deep the press-in dent is, for every effect except Penetration. Higher: deeper dents. "
+                + "Lower: shallower. 0 = no dent. It sits in this section but acts everywhere: in the Ripple "
+                + "and Fat Jiggle looks it is the only dent control, elsewhere it scales Intensity (Field "
+                + "\u00b7 Contact).");
 
             schema.AddSlider(sec, "fx_ripplesm", "Smoothing", 0f, 10f, 10f, GetSm, SetSm);
-            schema.Tooltip("fx_ripplesm", "Smoothing of the wave layer only. The contact dent has its own.");
+            schema.Tooltip("fx_ripplesm",
+                "Smooths the waves only, not the dent. Higher: soft, rounded waves. Lower: crisp, but can "
+                + "look jagged. 0 = unsmoothed. Works together with: Smoothing (Field \u00b7 Fat Jiggle): one pass "
+                + "is shared, and the larger of the two values that are switched on is used for both.");
         }
 
         static float GetOuter(SoftBodySuite.FieldRegion r) { return r.rippleFromOuter; }

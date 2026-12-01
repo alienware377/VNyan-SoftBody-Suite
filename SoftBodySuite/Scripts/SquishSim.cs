@@ -13,7 +13,7 @@ namespace SoftBodySuite.Squish
     {
         public float radius = 0.015f;            // extra skin gap on top of each capsule
 
-        class Cap { public Transform bone; public Vector3 la, lb; public float rad; }
+        class Cap { public Transform bone; public Vector3 la, lb; public float rad; public bool hand; }
         List<Cap> caps; int exCount = -1;
 
         // active capsules this frame (proxy-local) + broadphase (midpoint, reach^2)
@@ -80,6 +80,10 @@ namespace SoftBodySuite.Squish
             smr.BakeMesh(tmp);
             Vector3[] mv = tmp.vertices;
             Transform ctr = smr.transform;
+            // the bake already carries a scaled renderer's scale when Unity skins it: position
+            // and rotation only. Weights and bones alone are not enough (see ProxyScale.Skins).
+            bool cScaled = ProxyScale.Scaled(ProxyScale.BakeScale(smr, ctr.lossyScale));
+            Matrix4x4 cM = cScaled ? ProxyScale.BakeToWorld(ctr) : Matrix4x4.identity;
             int nv = Mathf.Min(mv.Length, bw.Length);
 
             // the whole hand (wrist + palm + fingers + thumb + wrist-twist) merges into ONE
@@ -124,7 +128,7 @@ namespace SoftBodySuite.Squish
                 if (wt < 0.35f || b < 0 || b >= bones.Length || bones[b] == null) continue;
                 b = remap[b];
                 if (grp[b] == null) grp[b] = new List<Vector3>();
-                grp[b].Add(bones[b].InverseTransformPoint(ctr.TransformPoint(mv[i])));
+                grp[b].Add(bones[b].InverseTransformPoint(cScaled ? cM.MultiplyPoint3x4(mv[i]) : ctr.TransformPoint(mv[i])));
             }
             Object.Destroy(tmp);
 
@@ -185,7 +189,7 @@ namespace SoftBodySuite.Squish
                         else pb += axis * 0.07f;
                     }
                 }
-                Cap cap = new Cap { bone = bones[b], la = pa, lb = pb, rad = rad };
+                Cap cap = new Cap { bone = bones[b], la = pa, lb = pb, rad = rad, hand = isHand || Handoff.IsHandBone(bones[b]) };
 
                 // STRICT WHITELIST: only the arm chain ever gets capsules. Statistical
                 // filters (pre-clip overlap tests) let soft-tissue bones slip through
@@ -207,11 +211,13 @@ namespace SoftBodySuite.Squish
         {
             nc = 0;
             if (caps == null || ca == null) return;
+            bool handsOut = Handoff.HandsOut;   // another plugin (SoftDent) presses the hands in itself
             float ps = Mathf.Max(1e-4f, proxyTr.lossyScale.x);
             for (int k = 0; k < caps.Count; k++)
             {
                 Cap c = caps[k];
                 if (c.bone == null) continue;
+                if (handsOut && c.hand) continue;
                 Vector3 a = proxyTr.InverseTransformPoint(c.bone.TransformPoint(c.la));
                 Vector3 b = proxyTr.InverseTransformPoint(c.bone.TransformPoint(c.lb));
                 float r = c.rad * Mathf.Max(1e-4f, c.bone.lossyScale.x) / ps;
@@ -378,8 +384,6 @@ namespace SoftBodySuite.Squish
         struct Wave { public Vector3 pos; public float t; public float amp; }
         readonly List<Wave> waves = new List<Wave>();
         float waveCooldown;
-        float[] cellNoise;
-        float cellNoiseSize = -1f;
 
         // carried from dynamics to output
         Vector3 lastLocalDown, lastCentroid, lastCentroidVel;
@@ -416,12 +420,13 @@ namespace SoftBodySuite.Squish
             int ncol = colCfg != null ? colCfg.Length : 0;
             if (capCp0 == null || capCp0.Length != ncol)
             { capCp0 = new Vector3[ncol]; capCp1 = new Vector3[ncol]; capRad = new float[ncol]; capValid = new bool[ncol]; }
+            bool handsOut = Handoff.HandsOut;
             for (int c = 0; c < ncol; c++)
             {
                 capValid[c] = false;
                 if (!colCfg[c].enabled || !string.IsNullOrEmpty(colCfg[c].mesh)) continue;
                 Transform ct = colTr != null ? colTr[c] : null;
-                if (ct == null) continue;
+                if (ct == null || (handsOut && Handoff.IsHandBone(ct))) continue;
                 capCp0[c] = proxy.InverseTransformPoint(ct.position);
                 capRad[c] = colCfg[c].radius / Mathf.Max(0.0001f, proxy.lossyScale.x);
                 capCp1[c] = colCfg[c].length > 0f
@@ -466,7 +471,7 @@ namespace SoftBodySuite.Squish
                 else
                 {
                     Transform ct = colTr != null ? colTr[c] : null;
-                    if (ct == null) continue;
+                    if (ct == null || (Handoff.HandsOut && Handoff.IsHandBone(ct))) continue;
                     Vector3 cp0 = proxy.InverseTransformPoint(ct.position);
                     float rad = colCfg[c].radius / Mathf.Max(0.0001f, proxy.lossyScale.x);
                     Vector3 cp = cp0;
@@ -557,7 +562,7 @@ namespace SoftBodySuite.Squish
             clothH = new float[n]; clothV = new float[n]; jelloF = new float[n];
             jelloPos = Vector3.zero; jelloVel = Vector3.zero;
             swayPos = Vector3.zero; swayVel = Vector3.zero; twist = 0f; twistVel = 0f;
-            primed = false; waves.Clear(); cellNoiseSize = -1f;
+            primed = false; waves.Clear();
 
             List<int>[] adj = new List<int>[n];
             for (int i = 0; i < n; i++) adj[i] = new List<int>(6);
@@ -738,20 +743,6 @@ namespace SoftBodySuite.Squish
                 twist = Mathf.Clamp(twist, -0.6f, 0.6f);
             }
             else { twist = 0f; twistVel = 0f; }
-
-            if (cfg.cellulite > 0.0001f && cellNoiseSize != cfg.celluliteSize)
-            {
-                cellNoise = new float[n];
-                float freq = Mathf.Lerp(220f, 25f, Mathf.Clamp01(cfg.celluliteSize));
-                for (int i = 0; i < n; i++)
-                {
-                    Vector3 p0 = baked[idx[i]];
-                    float v1 = Mathf.PerlinNoise(p0.x * freq, p0.y * freq * 0.9f + p0.z * freq * 0.7f);
-                    float v2 = Mathf.PerlinNoise(p0.z * freq * 1.3f + 11.7f, p0.x * freq * 1.1f + 5.3f);
-                    cellNoise[i] = (v1 + v2) * 0.5f - 0.5f;
-                }
-                cellNoiseSize = cfg.celluliteSize;
-            }
 
             float maxOff = Mathf.Max(0.001f, cfg.maxOffset);
             float dampMul = Mathf.Pow(1f - damp, dt * 30f * dmul);

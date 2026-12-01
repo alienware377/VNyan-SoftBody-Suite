@@ -298,7 +298,7 @@ namespace SoftBodySuite
             return new PresetFile();
         }
 
-        public static void Save(string path, PresetFile pf)
+        public static bool Save(string path, PresetFile pf)
         {
             try
             {
@@ -308,8 +308,9 @@ namespace SoftBodySuite
                 File.WriteAllText(tmp, JsonConvert.SerializeObject(pf, Formatting.Indented));
                 if (File.Exists(path)) File.Replace(tmp, path, null);
                 else File.Move(tmp, path);
+                return true;
             }
-            catch (Exception e) { Debug.LogWarning("[Presets] save failed: " + e.Message); }
+            catch (Exception e) { Debug.LogWarning("[Presets] save failed: " + e.Message); return false; }
         }
 
         // deep copy through JSON so a preset never aliases the live config

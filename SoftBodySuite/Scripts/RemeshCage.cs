@@ -22,14 +22,57 @@ namespace SoftBodySuite.Jello
         int[] pV, pA, pB, pC; float[] pwA, pwB, pwC;            // original vert -> cage tri (projection)
         int[][] cageNbr; Vector3[] tmpDisp;                     // cage graph adjacency + scratch for disp smoothing
 
+        // the render verts Project writes (each once), read only
+        public int[] ProjVerts { get { return pV; } }
+
+        // The render verts InterpBaked reads (the corners of the original triangle each cage
+        // vert is bound to), each once, ascending. Everything else in the arrays handed to
+        // InterpBaked is never looked at. Built on first use, read only.
+        int[] bindUnion;
+        public int[] BindVerts
+        {
+            get
+            {
+                if (bindUnion == null && bindA != null)
+                {
+                    int top = 0;
+                    for (int i = 0; i < bindA.Length; i++)
+                        top = System.Math.Max(top, System.Math.Max(bindA[i], System.Math.Max(bindB[i], bindC[i])));
+                    bool[] seen = new bool[top + 1];
+                    int n = 0;
+                    for (int i = 0; i < bindA.Length; i++)
+                    {
+                        int a = bindA[i], b = bindB[i], c = bindC[i];
+                        if (a >= 0 && !seen[a]) { seen[a] = true; n++; }
+                        if (b >= 0 && !seen[b]) { seen[b] = true; n++; }
+                        if (c >= 0 && !seen[c]) { seen[c] = true; n++; }
+                    }
+                    int[] u = new int[n];
+                    for (int v = 0, w = 0; v <= top; v++) if (seen[v]) u[w++] = v;
+                    bindUnion = u;
+                }
+                return bindUnion;
+            }
+        }
+
         public string logTag = "[Cage]";
         public Vector3 restMin, restMax;                         // cage rest AABB (source-local)
         TriGrid projGrid;                                        // retained for follower binding
         public volatile bool buildDone;                          // set by the worker thread
         public volatile bool buildOk;
         public volatile string stage = "queued";                 // progress for the MAIN thread to log
-        public volatile string note = "";                        // error/warning detail (logged by main)
+        public volatile string note = "";
+        public volatile string stats = "";                       // build numbers, logged by main                        // error/warning detail (logged by main)
         public int gateUsed, gateFallback;                       // normal-gate stats (logged by main)
+        // Separate pieces of the painted surface (two breasts that only meet through unpainted
+        // skin, say) stay separate however close they come: no cage vertex is pulled onto
+        // another piece's skin, no vertex rides another piece's cage, and through simPiece no
+        // jell-o solver node takes in cage verts of two pieces. With one piece, or with this
+        // off, the cage is built exactly as before.
+        public bool keepPieces = true;
+        public int pieceCount;                                   // separate pieces found (logged by main)
+        public int seamJoins;                                    // pieces joined to another across an unwelded seam (logged by main)
+        public int[] simPiece;                                   // piece of each cage vert, null = one piece or not kept apart
 
         // MAIN THREAD ONLY: region lists are mutated by painting, so the paint union
         // must be flattened before the worker thread starts
@@ -95,27 +138,62 @@ namespace SoftBodySuite.Jello
             // grid cell ~ the ORIGINAL submesh's typical edge (equilateral estimate):
             // sizing it from the target L made every query a near-full scan at coarse L
             float typEdge = Mathf.Sqrt(area * 2.3094f / Mathf.Max(1, oT.Length / 3));
+            // which piece every vertex is on, carried through the remesh (null = one piece)
+            int[] oPiece = Pieces(oP.Length, oT, out pieceCount);
+            seamJoins = 0;
+            if (oPiece != null)
+                oPiece = JoinSeams(oPiece, ref pieceCount, out seamJoins, oP, oRep, repLocal, meshTris, weldOf, mNrm,
+                                   Mathf.Max(0.0002f, 0.25f * typEdge));
+            if (!keepPieces) oPiece = null;
+            List<int> C = oPiece != null ? new List<int>(oPiece) : null;
             TriGrid grid = new TriGrid(oP, oT, Mathf.Clamp(typEdge * 2f, 0.002f, 0.05f));
+            if (oPiece != null) grid.triPiece = TriPieces(oT, oPiece);
 
             // isotropic remesh (Botsch-Kobbelt style): split long, collapse short,
             // flip for valence, relax + reproject onto the original surface
             System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
             const long BUDGET = 9000;
             // hard ceiling on cage size: a correct build lands near `est` verts, so this
-            // only trips on a real runaway: it guarantees the loop can never hang
-            int vertCeiling = Mathf.Clamp((int)(est * 2f) + 4000, 16000, 120000);
-            bool budgetHit = false;
+            // only trips on a genuine runaway: it guarantees the loop can never hang
+            // P keeps collapsed verts until CompactUnused, so the count starts at the painted
+            // surface's own size and the splits come on top of it. A large region (breasts plus
+            // thighs and butt), or one rebuilt while blendshapes have made it much bigger,
+            // used to cross a fixed 16000 in the first pass and keep a render-resolution cage.
+            int vertCeiling = Mathf.Max(Mathf.Clamp((int)(est * 2f) + 4000, 16000, 120000),
+                                        oP.Length + (int)(est * 2f) + 4000);
+            bool budgetHit = false, splitStop = false;
+            float srcMax = 0f, srcSum = 0f;
+            for (int t = 0; t < oT.Length; t += 3)
+                for (int k = 0; k < 3; k++)
+                {
+                    float el = (oP[oT[t + k]] - oP[oT[t + (k + 1) % 3]]).magnitude;
+                    srcSum += el; if (el > srcMax) srcMax = el;
+                }
+            System.Text.StringBuilder st = new System.Text.StringBuilder();
+            st.Append("src ").Append(oP.Length).Append(" verts ").Append(oT.Length / 3).Append(" tris, area ")
+              .Append(area.ToString("0.0000")).Append(" m2, est ").Append(est.ToString("0")).Append(", L ")
+              .Append(L.ToString("0.0000")).Append(", src edge mean ").Append((srcSum / Mathf.Max(1, oT.Length)).ToString("0.0000"))
+              .Append(" max ").Append(srcMax.ToString("0.0000")).Append(", ceiling ").Append(vertCeiling).Append("; verts per pass");
             for (int pass = 0; pass < passes && !budgetHit; pass++)
             {
                 stage = "remesh pass " + (pass + 1) + "/" + passes;
                 // splits and collapses each need several sweeps to converge when the
                 // target is far from the source edge lengths (one sweep only touches
-                // each triangle once): iterate until nothing changes
-                for (int i = 0; i < 8; i++)
+                // each triangle once); iterate until nothing changes
+                // Over the ceiling only the SPLITTING stops: the collapses, flips and smoothing
+                // still run every pass. Stopping everything left the source's own tiny triangles
+                // (0.4 mm nipple detail) in the cage, and nodes that close together were pulled
+                // apart by the solve faster than their links could hold them (needles).
+                for (int i = 0; i < 8 && !splitStop; i++)
                 {
                     if (sw.ElapsedMilliseconds > BUDGET) { budgetHit = true; break; }
-                    if (P.Count > vertCeiling) { budgetHit = true; note = "vert ceiling " + vertCeiling + " hit: geometry likely degenerate"; break; }
-                    if (SplitLong(P, W, T, L * 1.334f, sw, BUDGET) == 0) break;
+                    if (P.Count > vertCeiling)
+                    {
+                        splitStop = true;
+                        note = "vert ceiling " + vertCeiling + " hit in pass " + (pass + 1) + ", stopped splitting (the cage keeps some long edges)";
+                        break;
+                    }
+                    if (SplitLong(P, W, C, T, L * 1.334f, sw, BUDGET) == 0) break;
                 }
                 for (int i = 0; i < 24 && !budgetHit; i++)
                 {
@@ -124,23 +202,27 @@ namespace SoftBodySuite.Jello
                 }
                 if (sw.ElapsedMilliseconds > BUDGET) budgetHit = true;
                 FlipEdges(P, T);
-                SmoothProject(P, T, grid);
+                SmoothProject(P, C, T, grid);
+                st.Append(' ').Append(P.Count);
             }
-            if (budgetHit)
-                note = "remesh time budget hit: using partially remeshed cage";
-            CompactUnused(P, W, T);
+            stats = st.ToString();
+            if (budgetHit && note.Length == 0)
+                note = "remesh time budget hit, using partially remeshed cage";
+            CompactUnused(P, W, C, T);
             if (P.Count < 4 || T.Count < 3) return false;
             stage = "binding (" + P.Count + " verts)";
 
             int ns = P.Count;
             simRest = P.ToArray(); simTris = T.ToArray();
+            simPiece = C != null ? C.ToArray() : null;
             simWeight = new float[ns];
             bindA = new int[ns]; bindB = new int[ns]; bindC = new int[ns];
             barA = new float[ns]; barB = new float[ns]; barC = new float[ns];
             for (int i = 0; i < ns; i++)
             {
                 int bt; Vector3 cp, bar;
-                if (!grid.Nearest(simRest[i], out bt, out cp, out bar)) return false;
+                if (!grid.Nearest(simRest[i], C != null ? C[i] : -1, out bt, out cp, out bar)
+                    && (C == null || !grid.Nearest(simRest[i], out bt, out cp, out bar))) return false;
                 simRest[i] = cp;                                 // sit exactly on the surface
                 bindA[i] = oRep[oT[bt]]; bindB[i] = oRep[oT[bt + 1]]; bindC[i] = oRep[oT[bt + 2]];
                 barA[i] = bar.x; barB[i] = bar.y; barC[i] = bar.z;
@@ -171,6 +253,12 @@ namespace SoftBodySuite.Jello
             // nothing passes (valley floor, degenerate normals): never worse than before.
             TriGrid sgrid = new TriGrid(simRest, simTris, Mathf.Max(L * 2f, 0.01f));
             sgrid.triNormals = mNrm != null ? triN : null;
+            if (C != null)
+            {
+                int[] sp = new int[nTri];
+                for (int t = 0; t < nTri; t++) sp[t] = C[simTris[t * 3]];
+                sgrid.triPiece = sp;
+            }
             projGrid = sgrid;   // kept alive: follower meshes bind against the same gated grid
             restMin = simRest[0]; restMax = simRest[0];
             for (int i = 1; i < ns; i++)
@@ -194,7 +282,9 @@ namespace SoftBodySuite.Jello
                     nq = nm2 > 1e-9f ? nq / nm2 : Vector3.zero;
                 }
                 int bt; Vector3 cp, bar; bool viaGate;
-                if (!sgrid.NearestGated(mvp[mem[0]], nq, 0.35f, out bt, out cp, out bar, out viaGate)) continue;
+                int pc = oPiece != null && repLocal[g] >= 0 ? oPiece[repLocal[g]] : -1;
+                if (!sgrid.NearestGated(mvp[mem[0]], nq, 0.35f, pc, out bt, out cp, out bar, out viaGate)
+                    && (pc < 0 || !sgrid.NearestGated(mvp[mem[0]], nq, 0.35f, out bt, out cp, out bar, out viaGate))) continue;
                 if (viaGate) gateUsed++; else gateFallback++;
                 for (int m = 0; m < mem.Count; m++)
                 {
@@ -225,6 +315,46 @@ namespace SoftBodySuite.Jello
             return true;
         }
 
+        // MAIN THREAD, after Build: which of several paint layers (indexed by each weld group's representative render vertex, as bindA holds)
+        // each cage vert sits in most strongly, by simWeight's barycentric sum. Ties go to the
+        // lower index; verts no layer reaches take a labelled neighbour's label, else 0.
+        // where every cage vert sits on another shape of the same render mesh (same binding)
+        public Vector3[] PointsOn(Vector3[] v)
+        {
+            if (bindA == null || v == null) return null;
+            Vector3[] o = new Vector3[bindA.Length];
+            for (int i = 0; i < o.Length; i++)
+                o[i] = v[bindA[i]] * barA[i] + v[bindB[i]] * barB[i] + v[bindC[i]] * barC[i];
+            return o;
+        }
+
+        public int[] LabelVerts(float[][] gw)
+        {
+            int ns = SimVertCount;
+            int[] lab = new int[ns];
+            List<int> q = new List<int>(ns);
+            for (int i = 0; i < ns; i++)
+            {
+                int best = -1; float bw = 0f;
+                for (int k = 0; k < gw.Length; k++)
+                {
+                    float[] g = gw[k];
+                    float s = g[bindA[i]] * barA[i] + g[bindB[i]] * barB[i] + g[bindC[i]] * barC[i];
+                    if (s > bw) { bw = s; best = k; }
+                }
+                lab[i] = best;
+                if (best >= 0) q.Add(i);
+            }
+            for (int h = 0; h < q.Count; h++)
+            {
+                int[] nb = cageNbr[q[h]];
+                for (int j = 0; j < nb.Length; j++)
+                    if (lab[nb[j]] < 0) { lab[nb[j]] = lab[q[h]]; q.Add(nb[j]); }
+            }
+            for (int i = 0; i < ns; i++) if (lab[i] < 0) lab[i] = 0;
+            return lab;
+        }
+
         // Bind an arbitrary point (source-local space, e.g. a clothing vert) to the cage:
         // same normal-gated nearest-triangle query the source mesh's projection uses.
         // Returns the tri's three CAGE VERT indices + barycentric weights + surface point.
@@ -248,6 +378,10 @@ namespace SoftBodySuite.Jello
         // loop pool's cheap hand-off even a ~1.4k-node cage pass is faster split (6000 made
         // the 5 projection-smoothing passes 0.10 -> 0.29 ms)
         const int CAGE_PAR_MIN = 512;
+        // InterpBaked only: it runs alone between long serial stretches, so every split wakes
+        // sleeping helpers for ~10 us of work. The jell-o cage (~600 nodes) stays on the
+        // calling thread; the field's (~3k) still splits.
+        const int CAGE_INTERP_MIN = 1024;
 
         public void InterpDelta(Vector3[] delta, Vector3[] outArr)
         {
@@ -260,30 +394,148 @@ namespace SoftBodySuite.Jello
             });
         }
 
-        public void InterpBaked(Vector3[] baked, Vector3[] normals)
+        // The jell-o stage's two cage samples in one pass, taken BEFORE its body pass scales
+        // disp and adds it to the verts: what the clothes ride (disp, times js when `scale`,
+        // the same rounding as scaling disp in place first) and the clean surface (bv - ud).
+        // Same operators in the same order as InterpDelta, so the same numbers. Either
+        // output may be null; one of the wrong length is skipped, as InterpDelta does.
+        public void InterpShownAndClean(Vector3[] disp, bool scale, float js, Vector3[] outArr,
+                                        Vector3[] bv, Vector3[] ud, Vector3[] cleanArr)
         {
+            Vector3[] oa, ca;
+            if (!InterpShownTargets(disp, outArr, bv, ud, cleanArr, out oa, out ca)) return;
             SoftBodySuite.Field.ParallelLoop.For(simBaked.Length, CAGE_PAR_MIN, delegate (int lo, int hi)
             {
-                for (int i = lo; i < hi; i++)
-                {
-                    simBaked[i] = baked[bindA[i]] * barA[i] + baked[bindB[i]] * barB[i] + baked[bindC[i]] * barC[i];
-                    Vector3 nn = normals[bindA[i]] * barA[i] + normals[bindB[i]] * barB[i] + normals[bindC[i]] * barC[i];
-                    float m = nn.magnitude;
-                    simNormals[i] = m > 1e-9f ? nn / m : Vector3.up;
-                }
+                InterpShownRange(disp, scale, js, oa, bv, ud, ca, lo, hi);
             });
         }
 
+        // The outputs InterpShownAndClean writes (null = skipped); false = it writes none.
+        public bool InterpShownTargets(Vector3[] disp, Vector3[] outArr, Vector3[] bv, Vector3[] ud, Vector3[] cleanArr,
+                                       out Vector3[] oa, out Vector3[] ca)
+        {
+            oa = null; ca = null;
+            if (simBaked == null) return false;
+            int ns = simBaked.Length;
+            oa = (disp != null && outArr != null && outArr.Length == ns) ? outArr : null;
+            ca = (bv != null && ud != null && cleanArr != null && cleanArr.Length == ns) ? cleanArr : null;
+            return oa != null || ca != null;
+        }
+
+        // InterpShownAndClean's loop over the cage nodes [lo, hi), each its own slot
+        public void InterpShownRange(Vector3[] disp, bool scale, float js, Vector3[] oa,
+                                     Vector3[] bv, Vector3[] ud, Vector3[] ca, int lo, int hi)
+        {
+            for (int i = lo; i < hi; i++)
+            {
+                int a = bindA[i], b = bindB[i], c = bindC[i];
+                if (oa != null)
+                {
+                    Vector3 da = disp[a], db = disp[b], dc = disp[c];
+                    if (scale) { da = da * js; db = db * js; dc = dc * js; }
+                    oa[i] = da * barA[i] + db * barB[i] + dc * barC[i];
+                }
+                if (ca != null)
+                    ca[i] = (bv[a] - ud[a]) * barA[i] + (bv[b] - ud[b]) * barB[i] + (bv[c] - ud[c]) * barC[i];
+            }
+        }
+
+        // Written out per component: every Vector3 operator result is a float local here, in
+        // the order the operators ran (InterpBakedRef), so the numbers are the same.
+        public void InterpBaked(Vector3[] baked, Vector3[] normals)
+        {
+            bool ck = CkDue(CK_INTERP);
+            SoftBodySuite.Field.ParallelLoop.For(simBaked.Length, CAGE_INTERP_MIN, delegate (int lo, int hi)
+            {
+                for (int i = lo; i < hi; i++)
+                {
+                    int ia = bindA[i], ib = bindB[i], ic = bindC[i];
+                    float wa = barA[i], wb = barB[i], wc = barC[i];
+                    Vector3 pa = baked[ia], pb = baked[ib], pc = baked[ic];
+                    float t1x = pa.x * wa, t1y = pa.y * wa, t1z = pa.z * wa;
+                    float t2x = pb.x * wb, t2y = pb.y * wb, t2z = pb.z * wb;
+                    float s1x = t1x + t2x, s1y = t1y + t2y, s1z = t1z + t2z;
+                    float t3x = pc.x * wc, t3y = pc.y * wc, t3z = pc.z * wc;
+                    simBaked[i] = new Vector3(s1x + t3x, s1y + t3y, s1z + t3z);
+                    Vector3 na = normals[ia], nb = normals[ib], nc = normals[ic];
+                    float u1x = na.x * wa, u1y = na.y * wa, u1z = na.z * wa;
+                    float u2x = nb.x * wb, u2y = nb.y * wb, u2z = nb.z * wb;
+                    float v1x = u1x + u2x, v1y = u1y + u2y, v1z = u1z + u2z;
+                    float u3x = nc.x * wc, u3y = nc.y * wc, u3z = nc.z * wc;
+                    float nx = v1x + u3x, ny = v1y + u3y, nz = v1z + u3z;
+                    float m = (float)System.Math.Sqrt(nx * nx + ny * ny + nz * nz);
+                    simNormals[i] = m > 1e-9f ? new Vector3(nx / m, ny / m, nz / m) : Vector3.up;
+                }
+            });
+            if (ck) InterpBakedCheck(baked, normals);
+        }
+
+        // (public for the jell-o stage's own check of a worker-side InterpBaked)
+        public void InterpBakedRef(Vector3[] baked, Vector3[] normals, Vector3[] outB, Vector3[] outN)
+        {
+            for (int i = 0; i < outB.Length; i++)
+            {
+                outB[i] = baked[bindA[i]] * barA[i] + baked[bindB[i]] * barB[i] + baked[bindC[i]] * barC[i];
+                Vector3 nn = normals[bindA[i]] * barA[i] + normals[bindB[i]] * barB[i] + normals[bindC[i]] * barC[i];
+                float m = nn.magnitude;
+                outN[i] = m > 1e-9f ? nn / m : Vector3.up;
+            }
+        }
+
+        void InterpBakedCheck(Vector3[] baked, Vector3[] normals)
+        {
+            int n = simBaked.Length;
+            CkSize(ref ckA, n); CkSize(ref ckB, n);
+            InterpBakedRef(baked, normals, ckA, ckB);
+            int diff = 0; float big = 0f;
+            CkCompare(simBaked, ckA, n, ref diff, ref big);
+            CkCompare(simNormals, ckB, n, ref diff, ref big);
+            CkPost(CK_INTERP, diff, 2 * n, big);
+        }
+
+        // per component as in InterpBaked (ProjectRef is the operator version)
         public void Project(Vector3[] disp)
         {
             // pV lists every projected render vert once (weld groups are disjoint), so
             // each k owns its own disp slot
             Vector3[] sd = simDisp;
+            bool ck = CkDue(CK_PROJECT);
+            if (ck) { CkSize(ref ckP, disp.Length); System.Array.Copy(disp, ckP, disp.Length); }
             SoftBodySuite.Field.ParallelLoop.For(pV.Length, 2048, delegate (int lo, int hi)
             {
-                for (int k = lo; k < hi; k++)
-                    disp[pV[k]] += sd[pA[k]] * pwA[k] + sd[pB[k]] * pwB[k] + sd[pC[k]] * pwC[k];
+                ProjectRange(disp, sd, lo, hi);
             });
+            if (ck)
+            {
+                ProjectRef(ckP, sd);
+                int diff = 0; float big = 0f;
+                CkCompare(disp, ckP, disp.Length, ref diff, ref big);
+                CkPost(CK_PROJECT, diff, disp.Length, big);
+            }
+        }
+
+        // Project's loop over the projected verts [lo, hi) of pV, reading the cage field sd
+        public void ProjectRange(Vector3[] disp, Vector3[] sd, int lo, int hi)
+        {
+            for (int k = lo; k < hi; k++)
+            {
+                Vector3 sa = sd[pA[k]], sb = sd[pB[k]], sc = sd[pC[k]];
+                float wa = pwA[k], wb = pwB[k], wc = pwC[k];
+                float t1x = sa.x * wa, t1y = sa.y * wa, t1z = sa.z * wa;
+                float t2x = sb.x * wb, t2y = sb.y * wb, t2z = sb.z * wb;
+                float s1x = t1x + t2x, s1y = t1y + t2y, s1z = t1z + t2z;
+                float t3x = sc.x * wc, t3y = sc.y * wc, t3z = sc.z * wc;
+                float s2x = s1x + t3x, s2y = s1y + t3y, s2z = s1z + t3z;
+                int v = pV[k];
+                Vector3 d = disp[v];
+                disp[v] = new Vector3(d.x + s2x, d.y + s2y, d.z + s2z);
+            }
+        }
+
+        void ProjectRef(Vector3[] disp, Vector3[] sd)
+        {
+            for (int k = 0; k < pV.Length; k++)
+                disp[pV[k]] += sd[pA[k]] * pwA[k] + sd[pB[k]] * pwB[k] + sd[pC[k]] * pwC[k];
         }
 
         // Smooth the CAGE displacement field before it is projected onto the mesh.
@@ -299,126 +551,295 @@ namespace SoftBodySuite.Jello
             int n = arr.Length;
             if (tmpDisp2 == null || tmpDisp2.Length != n) tmpDisp2 = new Vector3[n];
             Vector3[] tmp = tmpDisp2;
-            for (int pass = 0; pass < passes; pass++)
+            bool ck = passes > 0 && CkDue(CK_ARRAY);
+            if (ck) { CkSize(ref ckA, n); System.Array.Copy(arr, ckA, n); }
+            // Jacobi passes as one job: even passes read arr and write tmp, odd ones the other
+            // way round, each node its own slot. An odd count ends in tmp: copied back once.
+            int[][] nbr = cageNbr;
+            SoftBodySuite.Field.ParallelLoop.ForPasses(passes, n, CAGE_PAR_MIN, delegate (int pass, int lo, int hi)
             {
-                // Jacobi pass: reads arr, writes tmp, each node its own slot
-                SoftBodySuite.Field.ParallelLoop.For(n, CAGE_PAR_MIN, delegate (int lo, int hi)
+                Vector3[] src = (pass & 1) == 0 ? arr : tmp, dst = (pass & 1) == 0 ? tmp : arr;
+                for (int i = lo; i < hi; i++)
                 {
-                    for (int i = lo; i < hi; i++)
-                    {
-                        int[] nb = cageNbr[i];
-                        if (nb.Length < 2) { tmp[i] = arr[i]; continue; }
-                        Vector3 avg = Vector3.zero;
-                        for (int j = 0; j < nb.Length; j++) avg += arr[nb[j]];
-                        avg /= nb.Length;
-                        tmp[i] = arr[i] + (avg - arr[i]) * 0.5f;
-                    }
-                });
-                System.Array.Copy(tmp, arr, n);
+                    int[] nb = nbr[i];
+                    if (nb.Length < 2) { dst[i] = src[i]; continue; }
+                    float ax = 0f, ay = 0f, az = 0f;
+                    for (int j = 0; j < nb.Length; j++) { Vector3 v = src[nb[j]]; ax = ax + v.x; ay = ay + v.y; az = az + v.z; }
+                    float dn = nb.Length;
+                    ax = ax / dn; ay = ay / dn; az = az / dn;
+                    Vector3 s = src[i];
+                    float dx = ax - s.x, dy = ay - s.y, dz = az - s.z;
+                    float ex = dx * 0.5f, ey = dy * 0.5f, ez = dz * 0.5f;
+                    dst[i] = new Vector3(s.x + ex, s.y + ey, s.z + ez);
+                }
+            });
+            if (passes > 0 && (passes & 1) == 1) System.Array.Copy(tmp, arr, n);
+            if (ck)
+            {
+                CkSize(ref ckB, n);
+                SmoothArrayRef(ckA, ckB, passes);
+                int diff = 0; float big = 0f;
+                CkCompare(arr, ckA, n, ref diff, ref big);
+                CkPost(CK_ARRAY, diff, n, big);
             }
         }
         Vector3[] tmpDisp2;
+
+        // the old SmoothArray, serial (every node writes its own slot, so the same numbers)
+        void SmoothArrayRef(Vector3[] arr, Vector3[] tmp, int passes)
+        {
+            int n = arr.Length;
+            for (int pass = 0; pass < passes; pass++)
+            {
+                for (int i = 0; i < n; i++)
+                {
+                    int[] nb = cageNbr[i];
+                    if (nb.Length < 2) { tmp[i] = arr[i]; continue; }
+                    Vector3 avg = Vector3.zero;
+                    for (int j = 0; j < nb.Length; j++) avg += arr[nb[j]];
+                    avg /= nb.Length;
+                    tmp[i] = arr[i] + (avg - arr[i]) * 0.5f;
+                }
+                System.Array.Copy(tmp, arr, n);
+            }
+        }
 
         public void SmoothDisp(int taubinPasses, int avgPasses)
         {
             if (cageNbr == null || simDisp == null) return;
             int n = simDisp.Length;
             if (tmpDisp == null || tmpDisp.Length != n) tmpDisp = new Vector3[n];
-            for (int pass = 0; pass < taubinPasses + avgPasses; pass++)
+            int P = taubinPasses + avgPasses;
+            bool ck = P > 0 && CkDue(CK_SMOOTH);
+            if (ck) { CkSize(ref ckA, n); System.Array.Copy(simDisp, ckA, n); }
+            // Jacobi passes as one job: even passes read A and write B, odd ones the other way
+            // round, each node its own slot (fewer than 2 neighbours copies). Ending on the
+            // buffer the old swap after every pass ended on gives the same numbers.
+            Vector3[] A = simDisp, B = tmpDisp;
+            int tp = taubinPasses;
+            SoftBodySuite.Field.ParallelLoop.ForPasses(P, n, CAGE_PAR_MIN, delegate (int pass, int lo, int hi)
             {
-                // Jacobi passes (read simDisp, write tmpDisp, swap): each node its own slot
-                float lam = pass >= taubinPasses ? 0.5f : ((pass & 1) == 0 ? 0.5f : -0.53f);
-                Vector3[] src = simDisp, dst = tmpDisp;
-                SoftBodySuite.Field.ParallelLoop.For(n, CAGE_PAR_MIN, delegate (int lo, int hi)
-                {
-                    for (int i = lo; i < hi; i++)
-                    {
-                        int[] nb = cageNbr[i];
-                        if (nb.Length < 2) { dst[i] = src[i]; continue; }
-                        Vector3 avg = Vector3.zero;
-                        for (int j = 0; j < nb.Length; j++) avg += src[nb[j]];
-                        avg /= nb.Length;
-                        dst[i] = src[i] + (avg - src[i]) * lam;
-                    }
-                });
-                simDisp = dst; tmpDisp = src;
+                SmoothRange(A, B, tp, pass, lo, hi);
+            });
+            if (P > 0 && (P & 1) == 1) { simDisp = B; tmpDisp = A; }
+            if (ck)
+            {
+                CkSize(ref ckB, n);
+                Vector3[] want = SmoothDispRef(ckA, ckB, taubinPasses, avgPasses);
+                int diff = 0; float big = 0f;
+                CkCompare(simDisp, want, n, ref diff, ref big);
+                CkPost(CK_SMOOTH, diff, n, big);
             }
         }
 
-        // -------- contact boost + slap (2nd-level squish) --------
-        // Runs on the MAIN thread each frame, after SmoothDisp and before Project, so the
-        // smoothers cannot dilute it. Boost: residual penetration of the SMOOTHED cage is
-        // pushed back out by depth*strength (the smoothing is exactly what re-sinks the
-        // skin into the collider: this restores the sharp local dent). Slap: a fast rise
-        // in penetration (approach speed) injects a decaying outward impulse, which the
-        // spread + the jello's own wobble turn into a visible smack. Both fields are
-        // diffused over the cage graph (shard law: no raw per-vertex steps).
-        float[] cbPrev, cbImp; Vector3[] cbDir, cbA, cbB;
-        public void ContactBoost(SquishSim sim, Transform proxy, float boost, int spread, float maxDepth,
-                                 float slapSens, float slapPower, float dt)
+        // Pass `pass` of SmoothDisp's job over the nodes [lo, hi) (tp = its Taubin passes)
+        public void SmoothRange(Vector3[] A, Vector3[] B, int tp, int pass, int lo, int hi)
         {
-            int n = simDisp.Length;
-            if (cbPrev == null || cbPrev.Length != n)
-            { cbPrev = new float[n]; cbImp = new float[n]; cbDir = new Vector3[n]; cbA = new Vector3[n]; cbB = new Vector3[n]; }
-            float decay = Mathf.Max(0f, 1f - dt * 5f);        // slap impulse fades over ~0.2 s
-            bool any = false;
-            for (int i = 0; i < n; i++)
+            int[][] nbr = cageNbr;
+            float lam = pass >= tp ? 0.5f : ((pass & 1) == 0 ? 0.5f : -0.53f);
+            Vector3[] src = (pass & 1) == 0 ? A : B, dst = (pass & 1) == 0 ? B : A;
+            for (int i = lo; i < hi; i++)
             {
-                Vector3 pnt = simBaked[i] + simDisp[i];
-                Vector3 dir;
-                float d = sim.PenetrationAt(pnt, proxy, out dir);
-                float rate = dt > 1e-5f ? (d - cbPrev[i]) / dt : 0f;
-                cbPrev[i] = d;
-                if (d > 0.0001f) cbDir[i] = dir;              // remember last push direction for the decay tail
-                float imp = cbImp[i] * decay;
-                if (slapPower > 0.001f && rate > slapSens)
-                    imp = Mathf.Max(imp, (rate - slapSens) * slapPower * 0.05f);   // 1 m/s over threshold ≈ 5 cm × power
-                cbImp[i] = imp;
-                Vector3 e = Vector3.zero;
-                if (d > 0.0001f && boost > 0.001f) e = cbDir[i] * Mathf.Min(d * boost, maxDepth);
-                if (imp > 0.0005f) e += cbDir[i] * Mathf.Min(imp, maxDepth);
-                cbA[i] = e;
-                if (e.sqrMagnitude > 1e-12f) any = true;
+                int[] nb = nbr[i];
+                if (nb.Length < 2) { dst[i] = src[i]; continue; }
+                float ax = 0f, ay = 0f, az = 0f;
+                for (int j = 0; j < nb.Length; j++) { Vector3 v = src[nb[j]]; ax = ax + v.x; ay = ay + v.y; az = az + v.z; }
+                float dn = nb.Length;
+                ax = ax / dn; ay = ay / dn; az = az / dn;
+                Vector3 s = src[i];
+                float dx = ax - s.x, dy = ay - s.y, dz = az - s.z;
+                float ex = dx * lam, ey = dy * lam, ez = dz * lam;
+                dst[i] = new Vector3(s.x + ex, s.y + ey, s.z + ez);
             }
-            if (!any) return;
-            for (int pass = 0; pass < spread; pass++)
+        }
+
+        // ---- SmoothDisp and Project run as passes of someone else's job (the jell-o
+        // stage's post-solve tail) ----
+        // SmoothDisp's two buffers (A = simDisp); false when SmoothDisp would return at once
+        public bool SmoothBuffers(out Vector3[] A, out Vector3[] B)
+        {
+            A = simDisp; B = null;
+            if (cageNbr == null || simDisp == null) return false;
+            int n = simDisp.Length;
+            if (tmpDisp == null || tmpDisp.Length != n) tmpDisp = new Vector3[n];
+            B = tmpDisp;
+            return true;
+        }
+
+        // after P passes on those buffers: the swap SmoothDisp makes at its end
+        public void SmoothDone(int P)
+        {
+            if (P > 0 && (P & 1) == 1) { Vector3[] a = simDisp; simDisp = tmpDisp; tmpDisp = a; }
+        }
+
+        // true when the next SmoothDisp with passes (smooth) or the next Project would run its
+        // self-check; the caller then makes those calls itself
+        public bool TailCheckDue(bool smooth)
+        {
+            return (smooth && ckTick[CK_SMOOTH] + 1 >= 600) || ckTick[CK_PROJECT] + 1 >= 600;
+        }
+
+        // what those calls do to the check counters when no check is due
+        public void TailCheckSkip(bool smooth)
+        {
+            if (smooth) ckTick[CK_SMOOTH]++;
+            ckTick[CK_PROJECT]++;
+        }
+
+        // the old SmoothDisp, serial, on the caller's buffers; returns the one holding the result
+        Vector3[] SmoothDispRef(Vector3[] cur, Vector3[] tmp, int taubinPasses, int avgPasses)
+        {
+            int n = cur.Length;
+            for (int pass = 0; pass < taubinPasses + avgPasses; pass++)
             {
+                float lam = pass >= taubinPasses ? 0.5f : ((pass & 1) == 0 ? 0.5f : -0.53f);
+                Vector3[] src = cur, dst = tmp;
                 for (int i = 0; i < n; i++)
                 {
                     int[] nb = cageNbr[i];
-                    if (nb.Length < 2) { cbB[i] = cbA[i]; continue; }
+                    if (nb.Length < 2) { dst[i] = src[i]; continue; }
                     Vector3 avg = Vector3.zero;
-                    for (int j = 0; j < nb.Length; j++) avg += cbA[nb[j]];
+                    for (int j = 0; j < nb.Length; j++) avg += src[nb[j]];
                     avg /= nb.Length;
-                    cbB[i] = cbA[i] + (avg - cbA[i]) * 0.5f;
+                    dst[i] = src[i] + (avg - src[i]) * lam;
                 }
-                Vector3[] sw = cbA; cbA = cbB; cbB = sw;
+                cur = dst; tmp = src;
             }
-            for (int i = 0; i < n; i++) simDisp[i] += cbA[i];
+            return cur;
+        }
+
+        // ---- self-checks of the per-component and single-job versions above. Every 600th
+        // call (the first 8 of a session for each) the old code runs on copies of the same
+        // inputs and every value must match exactly: float ==, so -0 equals +0, and two NaNs
+        // count as equal. The field can call these on its solve thread, so the line is
+        // queued here and the jell-o stage logs it on the main thread (TakeCheckLog).
+        const int CK_SMOOTH = 0, CK_ARRAY = 1, CK_PROJECT = 2, CK_INTERP = 3, CK_N = 4;
+        static readonly string[] CkNames = { "cage smooth", "cage smooth array", "cage project", "cage interp" };
+        static readonly int[] ckClaims = new int[CK_N];
+        readonly int[] ckTick = new int[CK_N];
+        Vector3[] ckA, ckB, ckP;
+        static readonly List<string> ckLines = new List<string>();
+        static volatile int ckQueued;
+
+        bool CkDue(int c)
+        {
+            if (++ckTick[c] < 600) return false;
+            ckTick[c] = 0;
+            return System.Threading.Interlocked.Increment(ref ckClaims[c]) <= 8;
+        }
+
+        static void CkSize(ref Vector3[] a, int n) { if (a == null || a.Length != n) a = new Vector3[n]; }
+
+        static bool CkSame(float a, float b) { return a == b || (float.IsNaN(a) && float.IsNaN(b)); }
+
+        static float CkGap(float a, float b)
+        {
+            if (CkSame(a, b)) return 0f;
+            float d = System.Math.Abs(a - b);
+            return float.IsNaN(d) ? float.PositiveInfinity : d;
+        }
+
+        static void CkCompare(Vector3[] got, Vector3[] want, int n, ref int diff, ref float big)
+        {
+            for (int i = 0; i < n; i++)
+            {
+                Vector3 a = got[i], b = want[i];
+                if (CkSame(a.x, b.x) && CkSame(a.y, b.y) && CkSame(a.z, b.z)) continue;
+                diff++;
+                float g = Mathf.Max(CkGap(a.x, b.x), Mathf.Max(CkGap(a.y, b.y), CkGap(a.z, b.z)));
+                if (g > big) big = g;
+            }
+        }
+
+        void CkPost(int c, int diff, int all, float big)
+        {
+            string s = "[SoftBody] pass2 check '" + CkNames[c] + "': " + diff + " of " + all + " differ (largest "
+                + big.ToString("G6", System.Globalization.CultureInfo.InvariantCulture) + " m)";
+            lock (ckLines) { ckLines.Add(s); ckQueued = ckLines.Count; }
+            // the render-sized copy is only needed while project checks are left
+            if (c == CK_PROJECT && ckClaims[CK_PROJECT] >= 8) ckP = null;
+        }
+
+        // MAIN THREAD: the next queued check line, or null (one int test when none)
+        public static string TakeCheckLog()
+        {
+            if (ckQueued == 0) return null;
+            lock (ckLines)
+            {
+                string s = null;
+                if (ckLines.Count > 0) { s = ckLines[0]; ckLines.RemoveAt(0); }
+                ckQueued = ckLines.Count;
+                return s;
+            }
         }
 
         // -------- viz --------
-        public Mesh MakeVizMesh()
+        // The cage as two submeshes: translucent faces and the edges as lines. Colours run
+        // from lo (no paint) to hi (full paint).
+        public Mesh MakeVizMesh(Color lo, Color hi)
         {
             Mesh m = new Mesh();
+            m.name = "cage_view";
             if (simRest.Length > 65000) m.indexFormat = UnityEngine.Rendering.IndexFormat.UInt32;
             m.vertices = simRest;
             Color[] cols = new Color[simRest.Length];
             for (int i = 0; i < cols.Length; i++)
-                cols[i] = Color.Lerp(new Color(0.15f, 0.3f, 1f), new Color(1f, 0.25f, 0.15f), simWeight[i]);
+                cols[i] = Color.Lerp(lo, hi, simWeight[i]);
             m.colors = cols;
-            m.triangles = simTris;
-            m.RecalculateNormals(); m.RecalculateBounds(); m.MarkDynamic();
+            m.subMeshCount = 2;
+            m.SetTriangles(simTris, 0);
+            HashSet<long> seen = new HashSet<long>();
+            List<int> lines = new List<int>(simTris.Length * 2);
+            for (int t = 0; t + 2 < simTris.Length; t += 3)
+                for (int e = 0; e < 3; e++)
+                {
+                    int a = simTris[t + e], b = simTris[t + (e + 1) % 3];
+                    if (seen.Add(EKey(a, b))) { lines.Add(a); lines.Add(b); }
+                }
+            m.SetIndices(lines.ToArray(), MeshTopology.Lines, 1);
+            m.RecalculateBounds(); m.MarkDynamic();
             return m;
         }
-        static readonly List<Vector3> vizScratch = new List<Vector3>();
-        public void UpdateViz(Mesh m)
+
+        // Fill and line materials for the cage view. Sprites/Default is the shader the paint
+        // overlay and the collider view already draw with inside VNyan (vertex colours, both
+        // sides, alpha), so it is tried first.
+        public static Material[] MakeVizMaterials()
         {
+            Shader sh = Shader.Find("Sprites/Default");
+            if (sh == null) sh = Shader.Find("Unlit/Color");
+            if (sh == null) sh = Shader.Find("Hidden/Internal-Colored");
+            if (sh == null) return null;
+            Material fill = new Material(sh);
+            fill.color = new Color(1f, 1f, 1f, 0.3f);
+            Material line = new Material(sh);
+            line.color = Color.white;
+            line.renderQueue = fill.renderQueue + 1;
+            return new Material[] { fill, line };
+        }
+
+        static readonly List<Vector3> vizScratch = new List<Vector3>();
+        // Puts each cage point on the finished body: the body triangle it is bound to, read from
+        // the stage's output arrays, then pushed lift metres along the surface normal so it
+        // sits just above the skin. Reads only the bind data and the arrays given, so it is the
+        // same on frames that skip the solve and safe next to a worker thread.
+        public void UpdateViz(Mesh m, Vector3[] baked, Vector3[] normals, float lift)
+        {
+            if (m == null || baked == null || normals == null || bindA == null || baked.Length != normals.Length) return;
+            int n = simRest.Length, nb = baked.Length;
             vizScratch.Clear();
-            for (int i = 0; i < simBaked.Length; i++)
-                vizScratch.Add(simBaked[i] + simDisp[i] + simNormals[i] * 0.0015f);
+            for (int i = 0; i < n; i++)
+            {
+                int ia = bindA[i], ib = bindB[i], ic = bindC[i];
+                if (ia < 0 || ib < 0 || ic < 0 || ia >= nb || ib >= nb || ic >= nb) { vizScratch.Add(simRest[i]); continue; }
+                Vector3 p = baked[ia] * barA[i] + baked[ib] * barB[i] + baked[ic] * barC[i];
+                Vector3 nn = normals[ia] * barA[i] + normals[ib] * barB[i] + normals[ic] * barC[i];
+                float mg = nn.magnitude;
+                if (mg > 1e-9f) p += nn * (lift / mg);
+                vizScratch.Add(p);
+            }
             m.SetVertices(vizScratch);
-            m.RecalculateNormals(); m.RecalculateBounds();
+            m.RecalculateBounds();
         }
 
         // ==================== remesh operators ====================
@@ -474,22 +895,176 @@ namespace SoftBodySuite.Jello
             }
             T.RemoveRange(w, T.Count - w);
         }
-        static void CompactUnused(List<Vector3> P, List<float> W, List<int> T)
+        static void CompactUnused(List<Vector3> P, List<float> W, List<int> C, List<int> T)
         {
             int n = P.Count;
             int[] map = new int[n]; for (int i = 0; i < n; i++) map[i] = -1;
             List<Vector3> nP = new List<Vector3>(n); List<float> nW = new List<float>(n);
+            List<int> nC = C != null ? new List<int>(n) : null;
             for (int t = 0; t < T.Count; t++)
             {
                 int v = T[t];
-                if (map[v] < 0) { map[v] = nP.Count; nP.Add(P[v]); nW.Add(W[v]); }
+                if (map[v] < 0) { map[v] = nP.Count; nP.Add(P[v]); nW.Add(W[v]); if (nC != null) nC.Add(C[v]); }
                 T[t] = map[v];
             }
             P.Clear(); P.AddRange(nP);
             W.Clear(); W.AddRange(nW);
+            if (C != null) { C.Clear(); C.AddRange(nC); }
         }
 
-        static int SplitLong(List<Vector3> P, List<float> W, List<int> T, float hi, System.Diagnostics.Stopwatch sw, long budget)
+        // Which piece of the surface each vertex is on, pieces being joined by triangles;
+        // null when it is all one piece.
+        static int[] Pieces(int nv, int[] T, out int count)
+        {
+            int[] par = new int[nv];
+            for (int i = 0; i < nv; i++) par[i] = i;
+            for (int t = 0; t < T.Length; t += 3)
+            {
+                Join(par, T[t], T[t + 1]);
+                Join(par, T[t + 1], T[t + 2]);
+            }
+            int[] id = new int[nv], piece = new int[nv];
+            for (int i = 0; i < nv; i++) id[i] = -1;
+            count = 0;
+            for (int i = 0; i < nv; i++)
+            {
+                int r = Root(par, i);
+                if (id[r] < 0) id[r] = count++;
+                piece[i] = id[r];
+            }
+            return count > 1 ? piece : null;
+        }
+        static int Root(int[] par, int i)
+        {
+            while (par[i] != i) { par[i] = par[par[i]]; i = par[i]; }
+            return i;
+        }
+        static void Join(int[] par, int a, int b)
+        {
+            a = Root(par, a); b = Root(par, b);
+            if (a != b) par[a] = b;
+        }
+        // Pieces that only look separate because the mesh is not welded between them (an unwelded
+        // seam, a part stitched on with vertices of its own) are one surface and stay joined: two
+        // pieces are one where an open edge of the whole mesh on one lies within tol of an open
+        // edge of the whole mesh on the other, with the skin on both sides facing the same way.
+        // The walls of a closed cleavage never join: they are not open edges of the mesh, and
+        // they face each other. Returns null when everything ends up as one piece.
+        static int[] JoinSeams(int[] piece, ref int count, out int joins, Vector3[] oP, int[] oRep, int[] repLocal,
+                               int[] meshTris, int[] weldOf, Vector3[] mNrm, float tol)
+        {
+            joins = 0;
+            // how many triangles of the whole mesh use each edge between two cage-source vertices,
+            // kept at the edge's lower vertex (a few neighbours each, so a plain list search)
+            int nl = oP.Length;
+            List<int>[] eTo = new List<int>[nl], eUse = new List<int>[nl];
+            for (int t = 0; t + 2 < meshTris.Length; t += 3)
+            {
+                int ga = weldOf[meshTris[t]], gb = weldOf[meshTris[t + 1]], gc = weldOf[meshTris[t + 2]];
+                if (ga == gb || gb == gc || ga == gc) continue;
+                int a = repLocal[ga], b = repLocal[gb], c = repLocal[gc];
+                CountUse(eTo, eUse, a, b); CountUse(eTo, eUse, b, c); CountUse(eTo, eUse, c, a);
+            }
+            List<int> ea = new List<int>(), eb = new List<int>();
+            float mean = 0f;
+            for (int a = 0; a < nl; a++)
+            {
+                if (eTo[a] == null) continue;
+                for (int k = 0; k < eTo[a].Count; k++)
+                {
+                    if (eUse[a][k] != 1) continue;
+                    int b = eTo[a][k];
+                    if (piece[a] != piece[b]) continue;   // on an unpainted triangle between two pieces: not a seam edge
+                    ea.Add(a); eb.Add(b);
+                    mean += (oP[a] - oP[b]).magnitude;
+                }
+            }
+            if (ea.Count == 0) return piece;
+            float cs = Mathf.Max(tol, mean / ea.Count);
+            Vector3 pad = new Vector3(tol, tol, tol);
+            Dictionary<long, List<int>> cells = new Dictionary<long, List<int>>();
+            for (int k = 0; k < ea.Count; k++)
+            {
+                Vector3 mn = Vector3.Min(oP[ea[k]], oP[eb[k]]) - pad, mx = Vector3.Max(oP[ea[k]], oP[eb[k]]) + pad;
+                int x0 = Mathf.FloorToInt(mn.x / cs), x1 = Mathf.FloorToInt(mx.x / cs);
+                int y0 = Mathf.FloorToInt(mn.y / cs), y1 = Mathf.FloorToInt(mx.y / cs);
+                int z0 = Mathf.FloorToInt(mn.z / cs), z1 = Mathf.FloorToInt(mx.z / cs);
+                if ((long)x1 - x0 > 16 || (long)y1 - y0 > 16 || (long)z1 - z0 > 16) continue;   // degenerate/NaN
+                for (int x = x0; x <= x1; x++)
+                    for (int y = y0; y <= y1; y++)
+                        for (int z = z0; z <= z1; z++)
+                        {
+                            long key = SeamKey(x, y, z);
+                            List<int> l;
+                            if (!cells.TryGetValue(key, out l)) { l = new List<int>(4); cells[key] = l; }
+                            l.Add(k);
+                        }
+            }
+            int[] par = new int[count];
+            for (int i = 0; i < count; i++) par[i] = i;
+            float tol2 = tol * tol;
+            for (int k = 0; k < ea.Count; k++)
+                for (int e = 0; e < 2; e++)
+                {
+                    int v = e == 0 ? ea[k] : eb[k];
+                    Vector3 p = oP[v];
+                    List<int> l;
+                    if (!cells.TryGetValue(SeamKey(Mathf.FloorToInt(p.x / cs), Mathf.FloorToInt(p.y / cs), Mathf.FloorToInt(p.z / cs)), out l)) continue;
+                    for (int j = 0; j < l.Count; j++)
+                    {
+                        int o = l[j];
+                        int pa = Root(par, piece[v]), pb = Root(par, piece[ea[o]]);
+                        if (pa == pb) continue;
+                        Vector3 a2 = oP[ea[o]], b2 = oP[eb[o]];
+                        if ((p - OnSegment(a2, b2, p)).sqrMagnitude > tol2) continue;
+                        int rv = oRep[v], ra = oRep[ea[o]], rb = oRep[eb[o]];
+                        if (mNrm != null && rv < mNrm.Length && ra < mNrm.Length && rb < mNrm.Length
+                            && Vector3.Dot(mNrm[rv], mNrm[ra] + mNrm[rb]) <= 0f) continue;
+                        par[pa] = pb;
+                        joins++;
+                    }
+                }
+            if (joins == 0) return piece;
+            int[] id = new int[count];
+            for (int i = 0; i < count; i++) id[i] = -1;
+            int nc = 0;
+            for (int i = 0; i < count; i++)
+            {
+                int r = Root(par, i);
+                if (id[r] < 0) id[r] = nc++;
+            }
+            count = nc;
+            if (nc <= 1) return null;
+            int[] np = new int[piece.Length];
+            for (int i = 0; i < piece.Length; i++) np[i] = id[Root(par, piece[i])];
+            return np;
+        }
+        static void CountUse(List<int>[] eTo, List<int>[] eUse, int a, int b)
+        {
+            if (a < 0 || b < 0) return;
+            int lo = a < b ? a : b, hi = a < b ? b : a;
+            if (eTo[lo] == null) { eTo[lo] = new List<int>(6); eUse[lo] = new List<int>(6); }
+            int k = eTo[lo].IndexOf(hi);
+            if (k < 0) { eTo[lo].Add(hi); eUse[lo].Add(1); }
+            else eUse[lo][k]++;
+        }
+        static long SeamKey(int x, int y, int z)
+        { return ((long)(x & 0x1FFFFF) << 42) | ((long)(y & 0x1FFFFF) << 21) | (long)(z & 0x1FFFFF); }
+        static Vector3 OnSegment(Vector3 a, Vector3 b, Vector3 p)
+        {
+            Vector3 ab = b - a;
+            float d = ab.sqrMagnitude;
+            if (d < 1e-20f) return a;
+            return a + ab * Mathf.Clamp01(Vector3.Dot(p - a, ab) / d);
+        }
+        static int[] TriPieces(int[] T, int[] piece)
+        {
+            int[] tp = new int[T.Length / 3];
+            for (int t = 0; t < tp.Length; t++) tp[t] = piece[T[t * 3]];
+            return tp;
+        }
+
+        static int SplitLong(List<Vector3> P, List<float> W, List<int> C, List<int> T, float hi, System.Diagnostics.Stopwatch sw, long budget)
         {
             int changed = 0;
             Dictionary<long, List<int>> e2t = EdgeTris(T);
@@ -510,6 +1085,7 @@ namespace SoftBodySuite.Jello
                 if (bad) continue;
                 int mid = P.Count;
                 P.Add((P[u] + P[v]) * 0.5f); W.Add((W[u] + W[v]) * 0.5f);
+                if (C != null) C.Add(C[u]);
                 changed++;
                 for (int j = 0; j < ts.Count; j++)
                 {
@@ -641,7 +1217,7 @@ namespace SoftBodySuite.Jello
         }
         static int Dev(int valence, bool bnd) { int d = valence - (bnd ? 4 : 6); return d < 0 ? -d : d; }
 
-        static void SmoothProject(List<Vector3> P, List<int> T, TriGrid grid)
+        static void SmoothProject(List<Vector3> P, List<int> C, List<int> T, TriGrid grid)
         {
             Dictionary<long, List<int>> e2t = EdgeTris(T);
             int n = P.Count;
@@ -658,7 +1234,7 @@ namespace SoftBodySuite.Jello
                 if (boundary[i] || cnt[i] < 3) continue;
                 Vector3 target = P[i] + (cen[i] / cnt[i] - P[i]) * 0.5f;
                 int bt; Vector3 cp, bar;
-                P[i] = grid.Nearest(target, out bt, out cp, out bar) ? cp : target;
+                P[i] = grid.Nearest(target, C != null ? C[i] : -1, out bt, out cp, out bar) ? cp : target;
             }
         }
 
@@ -692,16 +1268,24 @@ namespace SoftBodySuite.Jello
             static long CKey(int x, int y, int z)
             { return ((long)(x & 0x1FFFFF) << 42) | ((long)(y & 0x1FFFFF) << 21) | (long)(z & 0x1FFFFF); }
 
-            public Vector3[] triNormals;   // optional, indexed by tri/3: enables the valley gate
+            public Vector3[] triNormals;   // optional, indexed by tri/3; enables the valley gate
+            public int[] triPiece;         // optional, indexed by tri/3: the piece of surface it is on
+
+            public bool NearestGated(Vector3 q, Vector3 nq, float tau, out int tri, out Vector3 cp, out Vector3 bar, out bool viaGate)
+            {
+                return NearestGated(q, nq, tau, -1, out tri, out cp, out bar, out viaGate);
+            }
 
             // Nearest with a FACING gate: only triangles with dot(nq, faceNormal) >= tau
             // are eligible; tracks the plain nearest as a fallback so a query never fails
-            // harder than the ungated version. viaGate reports which path won.
-            public bool NearestGated(Vector3 q, Vector3 nq, float tau, out int tri, out Vector3 cp, out Vector3 bar, out bool viaGate)
+            // harder than the ungated version. viaGate reports which path won. A piece of 0 or
+            // more only looks at the triangles on that piece (triPiece).
+            public bool NearestGated(Vector3 q, Vector3 nq, float tau, int piece, out int tri, out Vector3 cp, out Vector3 bar, out bool viaGate)
             {
                 viaGate = false;
                 if (triNormals == null || nq.sqrMagnitude < 0.5f)
-                    return Nearest(q, out tri, out cp, out bar);
+                    return Nearest(q, piece, out tri, out cp, out bar);
+                bool all = piece < 0 || triPiece == null;
                 tri = -1; cp = q; bar = new Vector3(1f, 0f, 0f);
                 int triAny = -1; Vector3 cpAny = q;
                 float best = float.MaxValue, bestAny = float.MaxValue;
@@ -719,6 +1303,7 @@ namespace SoftBodySuite.Jello
                                 for (int j = 0; j < l.Count; j++)
                                 {
                                     int t = l[j];
+                                    if (!all && triPiece[t / 3] != piece) continue;
                                     Vector3 c2 = ClosestPointTriangle(q, P[T[t]], P[T[t + 1]], P[T[t + 2]]);
                                     float d = (q - c2).sqrMagnitude;
                                     if (d < bestAny) { bestAny = d; triAny = t; cpAny = c2; }
@@ -785,8 +1370,14 @@ namespace SoftBodySuite.Jello
 
             public bool Nearest(Vector3 q, out int tri, out Vector3 cp, out Vector3 bar)
             {
+                return Nearest(q, -1, out tri, out cp, out bar);
+            }
+
+            public bool Nearest(Vector3 q, int piece, out int tri, out Vector3 cp, out Vector3 bar)
+            {
                 tri = -1; cp = q; bar = new Vector3(1f, 0f, 0f);
                 float best = float.MaxValue;
+                bool all = piece < 0 || triPiece == null;
                 int cx = Mathf.FloorToInt(q.x / cell), cy = Mathf.FloorToInt(q.y / cell), cz = Mathf.FloorToInt(q.z / cell);
                 for (int ring = 0; ring <= 24; ring++)
                 {
@@ -798,7 +1389,8 @@ namespace SoftBodySuite.Jello
                                 if (m != ring) continue;
                                 List<int> l;
                                 if (!cells.TryGetValue(CKey(cx + dx, cy + dy, cz + dz), out l)) continue;
-                                for (int j = 0; j < l.Count; j++) Test(q, l[j], ref tri, ref cp, ref best);
+                                for (int j = 0; j < l.Count; j++)
+                                    if (all || triPiece[l[j] / 3] == piece) Test(q, l[j], ref tri, ref cp, ref best);
                             }
                     if (tri >= 0 && best <= (ring * cell) * (ring * cell)) break;
                 }

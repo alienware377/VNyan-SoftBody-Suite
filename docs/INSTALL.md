@@ -14,7 +14,7 @@
 
 ## Option A: installer (recommended)
 
-1. Download **`VNyan-SoftBody-Suite-v3.0.0.zip`** and unzip it anywhere.
+1. Download **`VNyan-SoftBody-Suite-v3.1.0.zip`** and unzip it anywhere.
 2. Close VNyan and double-click **`install.bat`**. (If VNyan is still open, the installer
    waits and asks you to close it, because VNyan locks its plugin files.)
 3. The installer **looks for VNyan by itself**: a VNyan that's open, the log VNyan keeps
@@ -31,7 +31,7 @@
    twice. They're moved, never deleted.
 5. Admin rights are requested **only if your VNyan folder is write-protected**. Most VNyan
    folders never see a Windows admin prompt.
-6. Start VNyan, open **Soft Body Suite** from the plugins menu and tick **On**. Done.
+6. Start VNyan, open **Soft Body Suite** from the plugins menu and switch **On**. Done.
 
 For scripts or unattended installs:
 

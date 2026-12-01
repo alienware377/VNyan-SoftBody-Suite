@@ -67,7 +67,7 @@ on top of animation (it undoes itself every frame, so nothing builds up).
 VNyan only. The plugin uses VNyan's plugin loading and UI systems.
 
 **Q: I turned up Field Mix and nothing changes.**
-First check the **Field · Master** tick is on: it switches the whole Field stage. Then check
+First check the **Field · Master** light is on: it switches the whole Field stage. Then check
 that the region is painted and *Enabled*: each enabled, painted region gets its own
 Field solver. Give the cage a few seconds to build after the stage starts or after you
 repaint. Ripple and Fat Jiggle only move when something sets them off: a touch, or your own
@@ -93,12 +93,13 @@ it smaller with the same timing, **Jiggle settle time** makes it calm down soone
 per-region tuning stays as it is.
 
 **Q: My clothes clip into the body / get left behind.**
-Open **Clothes**, tick the section on and turn on **Move the clothes onto the body**. Raise
+Open **Clothes**, switch the section on and turn on **Move the clothes onto the body**. Raise
 **Cloth follow range** if some parts of a garment don't follow, and use **Min cloth gap** or
 **Keep clothes off the skin** for tight spots. Keep **Push clothes out of the skin** (the skin
 guard) on: it lifts cloth back out of the body you see. If the model's clothes already dip
 into the skin (often under and between the breasts), raise **Guard: fix cloth sunk in skin**
 slowly. As a last resort, **Tuck the body back in** pushes flesh inside the garment instead.
+For snug clothes, try **Tight fit** in **Clothes, Garments**.
 
 **Q: A bow or ribbon on my outfit tears apart when I move.**
 Set **Floating parts: move as one** to 1 so floating accessories move as one rigid piece,
@@ -175,3 +176,11 @@ its own solver, so thighs and breasts can use completely different effects.
 The solvers reset themselves if they go unstable (watch the log for "destabilised"). If a
 region looks stuck, hit **Reload**. F11 dumps plus the log are the right things to share
 when you ask for help.
+
+**Q: Hair or props move with the body.**
+Open **Clothes, Garments, Choose per garment...** and set them to **Off**. Every garment that
+follows costs frame rate, so switching off what you don't need also makes the suite lighter.
+
+**Q: The clothes are slow.**
+The clothes pass grows with the number of garments that follow. Set hidden outfits and inner
+layers to **Off** in the garment list first.

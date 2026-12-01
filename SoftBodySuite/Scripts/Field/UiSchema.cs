@@ -172,12 +172,16 @@ namespace SoftBodySuite.Field
                 if (l != null && v != null) { sTpl = rt; lTpl = l; vTpl = v; }
             }
             RectTransform tTpl = null, bTpl = null;
+            // a toggle row clones from a FULL-WIDTH toggle: the first one found may be a
+            // third-width cell in the middle of a row, which put "Tight fit" mid-row
+            float fullW = (vTpl != null && lTpl != null) ? (vTpl.anchoredPosition.x + vTpl.rect.width) - lTpl.anchoredPosition.x : 380f;
             for (int i = 0; i < sectionContent.childCount; i++)
             {
                 RectTransform rt = sectionContent.GetChild(i) as RectTransform;
                 if (rt == null) continue;
-                if (tTpl == null && rt.name.StartsWith("Toggle_", StringComparison.Ordinal)
-                    && rt.GetComponent<Toggle>() != null && rt.Find("Label") != null) tTpl = rt;
+                if (rt.name.StartsWith("Toggle_", StringComparison.Ordinal)
+                    && rt.GetComponent<Toggle>() != null && rt.Find("Label") != null
+                    && (tTpl == null || (tTpl.rect.width < fullW * 0.95f && rt.rect.width > tTpl.rect.width))) tTpl = rt;
                 if (bTpl == null && rt.name.StartsWith("Button_", StringComparison.Ordinal)
                     && rt.GetComponent<Button>() != null && rt.GetComponentInChildren<Text>(true) != null) bTpl = rt;
             }
@@ -236,7 +240,8 @@ namespace SoftBodySuite.Field
                     }
                     else if (r.kind == UiKind.Toggle && tTpl != null)
                     {
-                        RectTransform t = CloneAt(tTpl, sectionContent, "Toggle_" + r.key, tTpl.anchoredPosition.x, cursorY);
+                        RectTransform t = CloneAt(tTpl, sectionContent, "Toggle_" + r.key, lTpl.anchoredPosition.x, cursorY);
+                        t.sizeDelta = new Vector2(fullW, t.sizeDelta.y);   // the whole row, light at its left edge
                         Toggle tg = t.GetComponent<Toggle>();
                         if (tg != null)
                         {

@@ -56,6 +56,7 @@ namespace SoftBodySuite.Field
         Vector3 maskCentroid;
         float maskWeight;
         float cageSpan;
+        bool reduced;              // ReduceMask has run since this frame's Prepare
 
         // Derived, not measured: contact is the only defined trigger, so the jerk
         // threshold had to be picked. It is expressed against the two numbers already
@@ -180,7 +181,9 @@ namespace SoftBodySuite.Field
             }
 
             if (energy > DiagEMax) DiagEMax = energy;
-            ReduceMask(ctx);
+            // The painted centroid is only read by the outermost-point start and the nipple
+            // finder, so it is worked out where one of them needs it (EnsureReduced).
+            reduced = false;
         }
 
         public static float DiagJerkMax, DiagAccMax, DiagVelMax, DiagJerkOn, DiagSens, DiagEMax;
@@ -212,6 +215,7 @@ namespace SoftBodySuite.Field
             ctx.markNipCount = 0;
             if (ctx.p.rippleFromNipples > 0.5f)
             {
+                EnsureReduced(ctx);
                 UpdateNipples(ctx);
                 for (int k = 0; k < nipN; k++) ctx.markNip[k] = nipNodes[k];
                 ctx.markNipCount = nipN;
@@ -241,6 +245,7 @@ namespace SoftBodySuite.Field
             float eContact = Mathf.Clamp(energy, 0f, 1.5f);
             float eAny = motionEdge ? eMotion : eContact;
             int pushed = 0;
+            if (motionEdge && p.rippleFromOuter > 0.5f) EnsureReduced(ctx);
             if (motionEdge && p.rippleFromOuter > 0.5f && maskWeight > 0f)
             {
                 // The flesh keeps going when the body changes speed, so it slaps out at its
@@ -411,6 +416,13 @@ namespace SoftBodySuite.Field
             return best;
         }
 
+        void EnsureReduced(FieldContext ctx)
+        {
+            if (reduced) return;
+            reduced = true;
+            ReduceMask(ctx);
+        }
+
         // paint-weighted centroid and a rough painted span, for the motion seed
         void ReduceMask(FieldContext ctx)
         {
@@ -449,30 +461,40 @@ namespace SoftBodySuite.Field
             schema.AddSlider(sec, "fx_impact", "Impact Sensitivity", 0f, 5f, 1.5f,
                 GetImpact, SetImpact);
             schema.Tooltip("fx_impact",
-                "How much energy a contact injects. Only RELATIVE speed inside the painted zone counts, so a slow press makes no wobble.");
+                "How much shake a touch gives. Higher: a hit or slap sets off bigger, longer ripples and "
+                + "jiggle. 0 = touches add no shake. It counts how fast the collider moves against the flesh, "
+                + "so a slow press adds little. Works together with: Ripple, Fat Jiggle (and the jiggle of "
+                + "Organic and Penetration), which all run on this shake energy.");
 
             schema.AddSlider(sec, "fx_relax", "Relax Time", 0.05f, 5f, 0.6f,
                 GetRelax, SetRelax);
             schema.Tooltip("fx_relax",
-                "Seconds for the excitation to fade. The whole field returns exactly to rest.");
+                "How long the shake lasts. After this many seconds about a third of it is left, and it is "
+                + "nearly gone after three times that. Higher: slow to settle, a long wobble. Lower: it stops "
+                + "quickly. 0.05 = almost at once.");
 
             // Default 0 on purpose: a config that has never seen this slider
             // behaves exactly as before, contact only, with no motion path at all.
             schema.AddSlider(sec, "fx_motionsens", "Motion Sensitivity", 0f, 5f, 0f,
                 GetMotionSens, SetMotionSens);
             schema.Tooltip("fx_motionsens",
-                "Jiggle from the body's OWN movement, with nothing touching it. 0 = contact only.");
+                "Lets the body's own movement, such as a hop or a sudden stop, start shake with nothing "
+                + "touching it. Higher: smaller jolts give a bigger shake. 0 = off, only touches cause shake. "
+                + "Works together with: Start: outermost point (Field \u00b7 Ripple), which needs this above 0.");
 
             schema.AddSlider(sec, "fx_jerkfilter", "Jerk Filter", 0.02f, 0.5f, 0.15f,
                 GetJerkFilter, SetJerkFilter);
             schema.Tooltip("fx_jerkfilter",
-                "Smoothing on the motion detector, in seconds. Raise it if webcam or VMC tracking makes the flesh twitch constantly.");
+                "How smooth the movement detector is, in seconds. Higher: ignores small twitches, such as "
+                + "shaky webcam or VMC tracking, but reacts a little later. Lower: reacts fast, but twitchy "
+                + "tracking can set it off. Only used when Motion Sensitivity is above 0.");
 
             schema.AddSlider(sec, "fx_accref", "Move needed (lower = easier)", 1f, 60f, 20f,
                 GetAccRef, SetAccRef);
             schema.Tooltip("fx_accref",
-                "How hard a move (m/s^2) must be to give a FULL-strength kick. LOWER = gentler moves trigger it. "
-                + "High values mean only violent jolts do anything; at 60 a normal dance barely registers.");
+                "How hard a move must be for a full-strength kick, in metres per second per second. Lower: "
+                + "gentle moves already trigger it. Higher: only violent jolts do anything, and at 60 a normal "
+                + "dance barely registers. Only used when Motion Sensitivity is above 0.");
         }
 
         // delegates are built once at UI build, never per frame
