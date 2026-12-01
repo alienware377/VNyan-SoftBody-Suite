@@ -15,6 +15,8 @@ $out  = Join-Path $env:TEMP "VNyan-SoftBody-Suite-v$Version.zip"
 $items = [ordered]@{
   'SoftFleshField/SoftFleshField.dll'   = Join-Path $root 'plugins\SoftFleshField\SoftFleshField.dll'
   'SoftFleshField/SoftFleshField.vnobj' = Join-Path $root 'plugins\SoftFleshField\SoftFleshField.vnobj'
+  'SoftDent/SoftDent.dll'             = Join-Path $root 'plugins\SoftDent\SoftDent.dll'
+  'SoftDent/SoftDent.vnobj'           = Join-Path $root 'plugins\SoftDent\SoftDent.vnobj'
   'install.bat'                       = Join-Path $root 'install.bat'
   'install.ps1'                       = Join-Path $root 'install.ps1'
   'README.md'                         = Join-Path $root 'README.md'
@@ -22,6 +24,7 @@ $items = [ordered]@{
   'docs/INSTALL.md'                   = Join-Path $root 'docs\INSTALL.md'
   'docs/USAGE.md'                     = Join-Path $root 'docs\USAGE.md'
   'docs/FAQ.md'                       = Join-Path $root 'docs\FAQ.md'
+  'docs/SOFTDENT.md'                  = Join-Path $root 'docs\SOFTDENT.md'
 }
 
 foreach ($k in $items.Keys) { if (-not (Test-Path $items[$k])) { throw "missing: $($items[$k])" } }

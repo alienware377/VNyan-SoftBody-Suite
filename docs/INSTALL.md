@@ -14,7 +14,7 @@
 
 ## Option A: installer (recommended)
 
-1. Download **`VNyan-SoftBody-Suite-v3.1.0.zip`** and unzip it anywhere.
+1. Download **`VNyan-SoftBody-Suite-v3.2.0.zip`** and unzip it anywhere.
 2. Close VNyan and double-click **`install.bat`**. (If VNyan is still open, the installer
    waits and asks you to close it, because VNyan locks its plugin files.)
 3. The installer **looks for VNyan by itself**: a VNyan that's open, the log VNyan keeps
@@ -46,12 +46,15 @@ prints the VNyan folders the search finds.
 ## Option B: manual copy
 
 1. Close VNyan.
-2. Copy the two files from the zip's `SoftFleshField` folder into:
+2. Copy the `SoftFleshField` folder, and `SoftDent` if you want it, so that you get:
 
 ```
 <your VNyan folder>\Items\Assemblies\SoftFleshField\
     SoftFleshField.dll
     SoftFleshField.vnobj
+<your VNyan folder>\Items\Assemblies\SoftDent\
+    SoftDent.dll
+    SoftDent.vnobj
 ```
 
    Keep the names exactly as they are. The DLL **must** be called `SoftFleshField.dll`,
@@ -75,7 +78,7 @@ If your VNyan folder is write-protected, Windows will ask for admin rights for t
 
 ## Updating
 
-Run the new `install.bat`, or replace the two files while VNyan is closed. Settings are
+Run the new `install.bat`, or replace the files in both folders while VNyan is closed. Settings are
 stored separately (see below) and survive updates.
 
 ## Going back to the classic suite
@@ -94,6 +97,7 @@ Suite 3 stays in its own files (below) for when you come back.
     softfleshfield.presets.json        presets and auto-load rules
     softfleshfield.regionpresets.json  region presets
     softfleshfield.migration.log       what was brought over (first start only)
+    softdent.json                      Soft Dent's settings
 ```
 
 **Coming from the classic suite (v2):** the first time Soft Body Suite 3 starts and finds no
@@ -124,8 +128,8 @@ to switch a diagnostic on. Delete it again and restart VNyan to switch it off.
 
 ## Uninstalling / temporarily disabling
 
-Close VNyan and move `<your VNyan folder>\Items\Assemblies\SoftFleshField\` somewhere outside
-`Items\Assemblies`. Move it back to re-enable.
+Close VNyan and move `<your VNyan folder>\Items\Assemblies\SoftFleshField\` (or `SoftDent\`)
+somewhere outside `Items\Assemblies`. Move it back to re-enable.
 
 ## Building from source
 

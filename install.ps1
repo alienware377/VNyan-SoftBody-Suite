@@ -15,6 +15,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 $plugin = "SoftFleshField"   # Soft Body Suite 3 (the folder and DLL keep this name)
+$extras = @("SoftDent")      # installed next to it when the download has them
 # the classic suite and the v1 studios: Soft Body Suite 3 replaces all of them
 $replaced = @("SoftBodySuite", "SquishStudio", "WobbleStudio", "JelloStudio")
 
@@ -129,6 +130,13 @@ if (-not $payload) {
     Write-Host "Unzip the whole download first, then run install.bat from inside the unzipped folder."
     Stop-Here 1
 }
+# every plugin folder to install: name -> folder with its .dll and .vnobj
+$payloads = [ordered]@{ $plugin = $payload }
+foreach ($x in $extras) {
+    foreach ($base in @($here, (Join-Path $here "plugins"))) {
+        if ((Test-Path -LiteralPath (Join-Path $base "$x\$x.dll")) -and (Test-Path -LiteralPath (Join-Path $base "$x\$x.vnobj"))) { $payloads[$x] = Join-Path $base $x; break }
+    }
+}
 
 # ---- pick the VNyan folder ----
 if (-not $Target) {
@@ -214,8 +222,10 @@ if (-not $writable) {
     # Admin windows can't always see the drive this was unzipped on (mapped, network or cloud
     # drives), so hand them a copy in a folder every account can read.
     $stage = Join-Path $env:ProgramData ("SoftBodySuiteInstall_" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
-    New-Item -ItemType Directory -Force -Path (Join-Path $stage $plugin) | Out-Null
-    Copy-Item -Path (Join-Path $payload "*") -Destination (Join-Path $stage $plugin) -Force
+    foreach ($name in $payloads.Keys) {
+        New-Item -ItemType Directory -Force -Path (Join-Path $stage $name) | Out-Null
+        Copy-Item -Path (Join-Path $payloads[$name] "*") -Destination (Join-Path $stage $name) -Force
+    }
     Copy-Item -LiteralPath $PSCommandPath -Destination (Join-Path $stage "install.ps1") -Force
     $argList = @("-NoProfile", "-ExecutionPolicy", "Bypass",
         "-File", "`"$(Join-Path $stage 'install.ps1')`"", "-Target", "`"$Target`"", "-Elevated")
@@ -247,19 +257,21 @@ if ($old.Count -gt 0) {
 
 # ---- install ----
 Write-Host ""
-$dstDir = Join-Path $assemblies $plugin
-New-Item -ItemType Directory -Force -Path $dstDir | Out-Null
-foreach ($f in @("$plugin.dll", "$plugin.vnobj")) {
-    $from = Join-Path $payload $f
-    $to = Join-Path $dstDir $f
-    Copy-Item -LiteralPath $from -Destination $to -Force
-    try { Unblock-File -LiteralPath $to } catch {}
-    if ((Get-FileHash -LiteralPath $from).Hash -ne (Get-FileHash -LiteralPath $to).Hash) {
-        Write-Host "ERROR: $f didn't copy correctly." -ForegroundColor Red
-        Stop-Here 1
+foreach ($name in $payloads.Keys) {
+    $dstDir = Join-Path $assemblies $name
+    New-Item -ItemType Directory -Force -Path $dstDir | Out-Null
+    foreach ($f in @("$name.dll", "$name.vnobj")) {
+        $from = Join-Path $payloads[$name] $f
+        $to = Join-Path $dstDir $f
+        Copy-Item -LiteralPath $from -Destination $to -Force
+        try { Unblock-File -LiteralPath $to } catch {}
+        if ((Get-FileHash -LiteralPath $from).Hash -ne (Get-FileHash -LiteralPath $to).Hash) {
+            Write-Host "ERROR: $f didn't copy correctly." -ForegroundColor Red
+            Stop-Here 1
+        }
     }
+    Write-Host ("  installed " + $name + " to " + $dstDir) -ForegroundColor Green
 }
-Write-Host ("  installed " + $plugin + " to " + $dstDir) -ForegroundColor Green
 
 if (Test-Path -LiteralPath (Join-Path $assemblies "SoftBodyStudio")) {
     Write-Host ""
@@ -275,6 +287,10 @@ if ($Elevated -and $here -like (Join-Path $env:ProgramData "SoftBodySuiteInstall
 Write-Host ""
 Write-Host "Done!" -ForegroundColor Cyan
 Write-Host "Start VNyan, open Soft Body Suite from the plugins menu and switch On at the top."
+if ($payloads.Contains("SoftDent")) {
+    Write-Host "Soft Dent (fingers pressing into the body) is installed too. It needs Material Studio"
+    Write-Host "to add the dent to your Poiyomi skin materials; see docs\SOFTDENT.md."
+}
 Write-Host "Your classic Soft Body Suite settings are brought over automatically the first time"
 Write-Host "(they are only read, never changed, so the classic suite still works if you go back)."
 Write-Host "Docs: https://github.com/alienware377/VNyan-SoftBody-Suite"

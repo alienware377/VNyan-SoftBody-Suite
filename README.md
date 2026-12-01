@@ -7,6 +7,11 @@ nested/overlapping bone chains, dense sub-millimeter detail geometry, and any `.
 without re-rigging. Blendshapes and face tracking keep working, because everything happens
 after the skinning bake.
 
+## What's new in 3.2
+
+- Soft Dent, a second plugin in the same download: fingers, thumbs and palms press into
+  the body (see below). The suite leaves the hands out of its colliders while it runs.
+
 ## What's new in 3.1
 
 - A tidier window: every switch is a green light, every sub-section folds out on its own, and
@@ -66,6 +71,20 @@ Every stage has an on/off light in its section title (for the Field stage it is 
 Turn any stage off and the rest keep working, and the clothes keep following. Jell-o always runs in the background (with its
 simulation off it simply passes the body through), because the clothes are fitted from it.
 
+## Soft Dent: fingers that press in
+
+**Soft Dent** comes with the suite as its own small plugin. Your avatar's fingers, thumbs and
+palms press into the body: the skin sinks in under each finger, with a soft wall around it
+and an optional ring of flesh pushed up around the dent. It runs in the shader on the GPU.
+
+- Needs [Material Studio](https://github.com/alienware377/VNyan-Material-Studio) v1.2.0 or newer: tick
+  **Soft dent** on the skin material (and the clothes over it) once, and it is built into
+  the locked Poiyomi shader. Without Soft Dent running, those materials look exactly the same.
+- With the suite running, Soft Dent asks it to leave the hands out of its colliders, so the
+  flesh stays where the fingers can reach it. Everything else in the suite keeps working.
+
+Setup and settings: [Soft Dent guide](docs/SOFTDENT.md).
+
 ## Highlights
 
 - Soft, smooth, shard-free dents from hand and arm capsule colliders, auto-fitted from any
@@ -87,7 +106,7 @@ simulation off it simply passes the body through), because the clothes are fitte
 
 ## Quick Start
 
-1. Download **`VNyan-SoftBody-Suite-v3.1.0.zip`** from
+1. Download **`VNyan-SoftBody-Suite-v3.2.0.zip`** from
    [Releases](https://github.com/alienware377/VNyan-SoftBody-Suite/releases), unzip it,
    close VNyan and run **`install.bat`**. It looks for VNyan by itself and asks you to
    confirm, or asks you to **open your VNyan folder** (the one with `VNyan.exe` inside).
@@ -116,7 +135,8 @@ Full walkthroughs: [Install Guide](docs/INSTALL.md) · [Usage Guide](docs/USAGE.
 `SoftBodySuite/Scripts/` (including its `Field/` subfolder) holds the runtime code and
 `SoftBodySuite/Editor/SuiteBuild.cs` builds the window into the `.vnobj` bundle. See
 [docs/INSTALL.md](docs/INSTALL.md#building-from-source) for the compiler flags and Unity
-version. The source of the classic v2 suite lives in
+version. Soft Dent's source is in `SoftDent/` (`SoftDent/build/build.rsp` compiles it,
+`SoftDent/Editor/SoftDentBuild.cs` builds its `.vnobj`). The source of the classic v2 suite lives in
 [`legacy/SoftBodySuite-v2/`](legacy/SoftBodySuite-v2/), and the old separate v1 studios in
 [`legacy/`](legacy/).
 

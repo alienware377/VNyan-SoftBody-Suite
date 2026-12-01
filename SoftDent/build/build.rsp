@@ -1,0 +1,25 @@
+-target:library
+-nologo
+-optimize+
+-nostdlib+
+-langversion:7.3
+-nowarn:0649,0414
+-out:build\SoftDent.dll
+-reference:"C:\Program Files\VNyan\VNyan_Data\Managed\mscorlib.dll"
+-reference:"C:\Program Files\VNyan\VNyan_Data\Managed\netstandard.dll"
+-reference:"C:\Program Files\VNyan\VNyan_Data\Managed\System.dll"
+-reference:"C:\Program Files\VNyan\VNyan_Data\Managed\System.Core.dll"
+-reference:"C:\Program Files\VNyan\VNyan_Data\Managed\UnityEngine.CoreModule.dll"
+-reference:"C:\Program Files\VNyan\VNyan_Data\Managed\UnityEngine.AssetBundleModule.dll"
+-reference:"C:\Program Files\VNyan\VNyan_Data\Managed\UnityEngine.ImageConversionModule.dll"
+-reference:"C:\Program Files\VNyan\VNyan_Data\Managed\UnityEngine.InputLegacyModule.dll"
+-reference:"C:\Program Files\VNyan\VNyan_Data\Managed\UnityEngine.UI.dll"
+-reference:"C:\Program Files\VNyan\VNyan_Data\Managed\UnityEngine.UIModule.dll"
+-reference:"C:\Program Files\VNyan\VNyan_Data\Managed\UnityEngine.TextRenderingModule.dll"
+-reference:"C:\Program Files\VNyan\VNyan_Data\Managed\UnityEngine.JSONSerializeModule.dll"
+-reference:"C:\Program Files\VNyan\VNyan_Data\Managed\UnityEngine.UnityWebRequestModule.dll"
+-reference:"C:\Program Files\VNyan\VNyan_Data\Managed\VNyanInterface.dll"
+-reference:"C:\Program Files\VNyan\VNyan_Data\Managed\Newtonsoft.Json.dll"
+-reference:"C:\Program Files\VNyan\VNyan_Data\Managed\UnityEngine.AnimationModule.dll"
+-reference:"C:\Program Files\VNyan\VNyan_Data\Managed\UnityEngine.PhysicsModule.dll"
+-recurse:"Scripts\*.cs"

@@ -42,7 +42,7 @@ namespace SoftBodySuite
         public const int    CONFIG_VERSION    = 3;
         // The release this build is, and where its releases live: the update check compares
         // the two and shows an "Update vX" button in the window header when GitHub has newer.
-        public const string VERSION           = "v3.1.0";
+        public const string VERSION           = "v3.2.0";
         public const string REPO              = "alienware377/VNyan-SoftBody-Suite";
 
         public GameObject windowPrefab;
