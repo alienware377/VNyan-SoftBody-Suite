@@ -1,5 +1,7 @@
 # Soft Body Suite 3 for VNyan: Mesh Soft-Body, Jiggle & Squish Physics Plugin for VTubers
 
+![Soft Body Suite](docs/soft-body-suite.png)
+
 **Real mesh-level soft-body physics for [VNyan](https://suvidriel.itch.io/vnyan) avatars: squishy collision, buttery jiggle, cartoon-style wobble, flesh that ripples, and clothes that stay on. On any rig, however messy.**
 
 The suite deforms the avatar **mesh** directly instead of bending bones, so it works with
