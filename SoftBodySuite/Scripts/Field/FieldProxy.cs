@@ -104,6 +104,18 @@ namespace SoftBodySuite.Field
             public bool motionPrimed;
             // projected into the render displacement by the last SolveAll
             public bool projected;
+            // Decided once a frame on the main thread (RefreshTouch) and read by the solve, so the
+            // verts the sparse loops visit and the regions the solve runs always agree: a cage,
+            // Field Mix above 0 and at least one source.
+            public bool live;
+            // the capsules this region's collider got this frame (see ApplyCapsules); grow-only
+            public Vector3[] cA, cB;
+            public float[] cR;
+            public bool[] cV, cL;
+            // a second collider holding every capsule, built only for the cull self-check
+            public FieldCollider colRef;
+            // solves since the last 'field sum' self-check
+            public int sumTick;
         }
         readonly List<RegionSolver> solvers = new List<RegionSolver>();
         RegionSolver S0 { get { return solvers.Count > 0 ? solvers[0] : null; } }
@@ -220,6 +232,25 @@ namespace SoftBodySuite.Field
         int capCount;
         Vector3[] capPrevA;
         int capPrevCount;
+        // per capsule, worked out once a frame for every region: midpoint, half the length, the
+        // radius of the sphere around it (FieldCollider's own broadphase sphere) and the velocity
+        // of its A end
+        Vector3[] capMid, capVel;
+        float[] capHalf, capReach;
+        bool capAnyFull;             // at least one capsule a FieldCollider would keep
+        // the breast-bone rays in proxy-local space, once a frame (every region filters them by distance)
+        Vector3[] nipPosL, nipDirL;
+        int nipLCount;
+
+        // Capsule culling, per region. A capsule whose broadphase sphere is further than CullSlack
+        // (metres) from the region's reach cannot hold any node of the region, and cannot be the
+        // nearest or first-hit primitive for one either, so the region's collider is given only
+        // the others. Off: every region gets every capsule, as before.
+        public static bool cullCapsules = true;
+        const float CullSlack = 0.35f;
+        const int CullMinCaps = 6;
+        static int cullChecks;
+        bool ckCullDue;
 
         // ---- mesh colliders ----
         readonly Dictionary<string, SkinnedMeshRenderer> colMeshSmr = new Dictionary<string, SkinnedMeshRenderer>();
@@ -648,6 +679,7 @@ namespace SoftBodySuite.Field
                 return;
             }
             s.cageBuilding = null;
+            if (c.stats.Length > 0) Debug.Log("[SfxField] '" + s.name + "' cage build: " + c.stats);
             if (c.note.Length > 0) Debug.LogWarning("[SfxField] '" + s.name + "' cage note: " + c.note);
             if (!c.buildOk)
             {
@@ -848,10 +880,14 @@ namespace SoftBodySuite.Field
                 ckPubDue = pubChecks < 8;
                 ckBoxDue = boxChecks < 8;
                 ckSnapDue = snapChecks < 8;
+                ckCullDue = cullCapsules && cullChecks < 8;
+                ckClrDue = clrChecks < 8;
+                ckBndDue = bndChecks < 8;
                 guardDue = true;
             }
             JoinWorker();   // the cage, the collider and the field are about to be touched
             msJoin = Lap("m.join");
+            FlushPendingCheck();
             DrawColliders();
             DrawOrigins();
             swDbg.Reset(); swDbg.Start();
@@ -1027,7 +1063,9 @@ namespace SoftBodySuite.Field
             CaptureFrameInputs(tr, pdt);
             if (tCap != 0L) FieldDiag.MarkSince("capture", tCap);
 
-            SolveAll(pdt, Time.time, bakedVerts, nrmIn, disp);
+            int[] clr = touch.Dense ? null : touch.idx;
+            if (ckClrDue) ClearCheck(disp, clr);
+            SolveAll(pdt, Time.time, bakedVerts, nrmIn, disp, clr);
             if (ckDispDue) DispCheck(null);
 
             if (heldDisp == null || heldDisp.Length != disp.Length)
@@ -1546,35 +1584,42 @@ namespace SoftBodySuite.Field
         // and `outDisp` the render-mesh displacement it writes; in async mode those are
         // private snapshots, so the main thread can move on to the next frame meanwhile.
         // ==================================================================
-        readonly System.Diagnostics.Stopwatch swSolve = new System.Diagnostics.Stopwatch();
-
         // Every live region solves on its own cage and adds its result into outDisp.
-        void SolveAll(float pdt, float now, Vector3[] bk, Vector3[] bn, Vector3[] outDisp)
+        // clearIdx: the verts that can hold a displacement (DispTouch.idx) when the array is known
+        // to be zero everywhere else, else null for the whole array.
+        void SolveAll(float pdt, float now, Vector3[] bk, Vector3[] bn, Vector3[] outDisp, int[] clearIdx)
         {
             // Project adds into its target. The async buffer was once never cleared and summed
             // every frame since startup (measured: 44 m on the render mesh). Clear once, here,
             // and let each region add its own share.
-            System.Array.Clear(outDisp, 0, outDisp.Length);
+            if (clearIdx == null) System.Array.Clear(outDisp, 0, outDisp.Length);
+            else ClearSparse(outDisp, clearIdx);
             for (int i = 0; i < solvers.Count; i++)
             {
                 RegionSolver r = solvers[i];
                 r.projected = false;
-                if (r.cage == null || r.tuned == null || r.tuned.sfxMix <= 0f || r.registry.Count == 0) continue;
+                if (!r.live) continue;
                 SolveOne(r, pdt, now, bk, bn, outDisp);
                 r.projected = true;
             }
+        }
+
+        // zero at the given verts only (the same bits Array.Clear leaves)
+        static void ClearSparse(Vector3[] a, int[] idx)
+        {
+            for (int k = 0; k < idx.Length; k++) a[idx[k]] = new Vector3(0f, 0f, 0f);
         }
 
         void SolveOne(RegionSolver s, float pdt, float now, Vector3[] bk, Vector3[] bn, Vector3[] outDisp)
         {
             float mix = Mathf.Clamp01(s.tuned.sfxMix);
             // (2) pull the skinned surface onto the cage
-            swSolve.Reset(); swSolve.Start();
+            long tm = FieldDiag.Stamp();
             s.cage.InterpBaked(bk, bn);
             System.Array.Copy(s.cage.simBaked, s.field.pos, s.field.n);
             System.Array.Copy(s.cage.simNormals, s.field.nrm, s.field.n);
-            for (int i = 0; i < s.field.n; i++) s.field.mask[i] = s.cage.simWeight[i];
-            swSolve.Stop(); FieldDiag.Mark("interp", (float)swSolve.Elapsed.TotalMilliseconds);
+            System.Array.Copy(s.cage.simWeight, s.field.mask, s.field.n);
+            FieldDiag.MarkSince("interp", tm);
 
             // (3) frame reset; events age before the sources so every source in this
             //     frame sees the same ages
@@ -1641,9 +1686,9 @@ namespace SoftBodySuite.Field
             // (4) Prepare pass, then Write pass: two passes over the whole registry,
             //     never merged. A reduction one source computes in Prepare has to be
             //     visible to every source's Write, not just the ones that sort later.
-            swSolve.Reset(); swSolve.Start();
+            tm = FieldDiag.Stamp();
             s.registry.PrepareAll(s.ctx);
-            swSolve.Stop(); FieldDiag.Mark("prepare", (float)swSolve.Elapsed.TotalMilliseconds);
+            FieldDiag.MarkSince("prepare", tm);
 
             for (int si = 0; si < s.registry.Count; si++)
             {
@@ -1651,18 +1696,18 @@ namespace SoftBodySuite.Field
                 // WasActive, not IsActive: OrganicSource publishes ctx.coreOverride from
                 // IsActive, and asking again mid-frame would answer a different question.
                 if (!s.registry.WasActive(si)) continue;
-                swSolve.Reset(); swSolve.Start();
+                tm = FieldDiag.Stamp();
                 src.Write(s.ctx, s.field);
-                swSolve.Stop(); FieldDiag.Mark(src.Id, (float)swSolve.Elapsed.TotalMilliseconds);
+                FieldDiag.MarkSince(src.Id, tm);
             }
 
             // (5) one shared finisher, each pass gated on postFlags
-            swSolve.Reset(); swSolve.Start();
+            tm = FieldDiag.Stamp();
             FieldPost.Run(s.ctx, s.field);
-            swSolve.Stop(); FieldDiag.Mark("post", (float)swSolve.Elapsed.TotalMilliseconds);
+            FieldDiag.MarkSince("post", tm);
 
             // (6) sum the three accumulators, scale by the crossfade, project to render
-            swSolve.Reset(); swSolve.Start();
+            tm = FieldDiag.Stamp();
             Vector3[] sd = s.cage.simDisp;
             // ---- THE LIMITER, MADE AN ACTUAL GUARANTEE ----------------------------------
             // Clamping the contact seed to maxDent was not enough: the blur-and-pile pass
@@ -1678,22 +1723,65 @@ namespace SoftBodySuite.Field
             //     measured 74 mm -> 42 mm from the seed clamp alone.
             float dentCap = 0f;
             if (s.tuned != null && s.tuned.maxDent > 0f) dentCap = s.tuned.maxDent;
-            if (dentCap > 0f)
-            {
-                for (int i = 0; i < s.field.n; i++)
-                {
-                    float m = s.field.dispContact[i].magnitude;
-                    if (m > dentCap) { s.field.dispContact[i] *= dentCap / m; telCapped++; }
-                }
-            }
-            for (int i = 0; i < s.field.n; i++)
-                sd[i] = (s.field.dispContact[i] + s.field.dispWave[i] + s.field.dispGuard[i]) * mix;
+            bool sumCk = ++s.sumTick >= 600 && sumChecks < 8;
+            if (s.sumTick >= 600) s.sumTick = 0;
+            Vector3[] ckC = null;
+            if (sumCk) ckC = SumCheckBegin(s);
+            int fn = s.field.n;
+            SumDisp(s.field.dispContact, s.field.dispWave, s.field.dispGuard, sd, fn, dentCap, mix);
+            if (ckC != null) SumCheckEnd(s, ckC, sd, dentCap, mix);
             float projAvg = settingsRef != null ? settingsRef.field.projAvg : 0f;
             float proxySmooth = settingsRef != null ? settingsRef.field.proxySmooth : 0f;
             if (projAvg > 0.5f || proxySmooth > 0.5f)
                 s.cage.SmoothDisp(Mathf.RoundToInt(proxySmooth), Mathf.RoundToInt(projAvg));
             s.cage.Project(outDisp);
-            swSolve.Stop(); FieldDiag.Mark("project", (float)swSolve.Elapsed.TotalMilliseconds);
+            FieldDiag.MarkSince("project", tm);
+        }
+
+        // The limiter and the sum, written per component (the Vector3 operators are calls on
+        // Mono). Every value the operators would have stored is stored here too, in the same
+        // order: the contact bucket is capped to `cap` first (cap 0: not at all), then
+        // (contact + wave + guard) * mix. SumDispRef is the operator version.
+        int SumDisp(Vector3[] dc, Vector3[] dw, Vector3[] dg, Vector3[] sd, int n, float cap, float mix)
+        {
+            int capped = 0;
+            if (cap > 0f)
+            {
+                for (int i = 0; i < n; i++)
+                {
+                    Vector3 c = dc[i];
+                    float m = (float)System.Math.Sqrt(c.x * c.x + c.y * c.y + c.z * c.z);
+                    if (m > cap)
+                    {
+                        float k = cap / m;
+                        dc[i] = new Vector3(c.x * k, c.y * k, c.z * k);
+                        capped++;
+                    }
+                }
+            }
+            for (int i = 0; i < n; i++)
+            {
+                Vector3 c = dc[i], w = dw[i], g = dg[i];
+                float x = c.x + w.x, y = c.y + w.y, z = c.z + w.z;
+                x = x + g.x; y = y + g.y; z = z + g.z;
+                x = x * mix; y = y * mix; z = z * mix;
+                sd[i] = new Vector3(x, y, z);
+            }
+            telCapped += capped;
+            return capped;
+        }
+
+        static void SumDispRef(Vector3[] dc, Vector3[] dw, Vector3[] dg, Vector3[] sd, int n, float cap, float mix)
+        {
+            if (cap > 0f)
+            {
+                for (int i = 0; i < n; i++)
+                {
+                    float m = dc[i].magnitude;
+                    if (m > cap) dc[i] *= cap / m;
+                }
+            }
+            for (int i = 0; i < n; i++) sd[i] = (dc[i] + dw[i] + dg[i]) * mix;
         }
 
         // ---- ASYNC SIM ---------------------------------------------------------
@@ -1722,6 +1810,7 @@ namespace SoftBodySuite.Field
             public volatile string err;
             public float pdt, now;
             public Vector3[] bk, bn, outDisp;
+            public int[] clearIdx;
 
             public SolveThread(FieldProxy p)
             {
@@ -1762,7 +1851,7 @@ namespace SoftBodySuite.Field
                     go.Wait();
                     go.Reset();
                     if (quit) return;
-                    try { owner.SolveAll(pdt, now, bk, bn, outDisp); }
+                    try { owner.SolveAll(pdt, now, bk, bn, outDisp, clearIdx); }
                     catch (System.Exception e) { err = e.GetBaseException().ToString(); }
                     done.Set();
                 }
@@ -1842,6 +1931,9 @@ namespace SoftBodySuite.Field
             if (solver == null) solver = new SolveThread(this);
             solver.pdt = pdt; solver.now = Time.time;
             solver.bk = workBaked; solver.bn = workNormals; solver.outDisp = dispWork;
+            // dispWork is zero outside the touched verts once the first dense frames are over
+            solver.clearIdx = touch.Dense ? null : touch.idx;
+            if (ckClrDue) ClearCheck(dispWork, solver.clearIdx);
             solveRunning = true;
             solver.Start();
             Lap("m.kick");
@@ -1864,6 +1956,8 @@ namespace SoftBodySuite.Field
                 capA = new Vector3[cap]; capB = new Vector3[cap];
                 capR = new float[cap]; capValid = new bool[cap]; capLimb = new bool[cap];
                 capPrevA = new Vector3[cap];
+                capMid = new Vector3[cap]; capVel = new Vector3[cap];
+                capHalf = new float[cap]; capReach = new float[cap];
                 // the new capPrevA is all zeroes; leaving capPrevCount alone would make the
                 // next relSpeed read (capA[c] - 0)/dt, i.e. a several-hundred-m/s phantom slap
                 // that charges the impulse envelope and pushes a ripple event out of nothing
@@ -1901,25 +1995,68 @@ namespace SoftBodySuite.Field
                 }
             }
             capCount = cnt;
-            for (int si = 0; si < solvers.Count; si++)
-                solvers[si].col.SetCapsules(capA, capB, capR, capValid, capLimb, capCount);
+
+            // What every region needs from the capsules, worked out once here. The sphere is the one
+            // FieldCollider.SetCapsules builds for its own broadphase, with the same arithmetic.
+            capAnyFull = false;
+            for (int c = 0; c < cnt; c++)
+            {
+                Vector3 a = capA[c], b = capB[c];
+                capMid[c] = (a + b) * 0.5f;
+                float half = (b - a).magnitude * 0.5f;
+                capHalf[c] = half;
+                capReach[c] = half + capR[c];
+                if (capValid[c] && !(capR[c] <= 0f)) capAnyFull = true;
+            }
 
             float idt = dt > 1e-6f ? 1f / dt : 0f;
             // A changed capsule count means slot c is not the same collider it was last frame
             // (a disabled collider shifts every later one down), so the difference is not a
             // velocity. Skip the derivative for that one frame rather than fire a fake impact.
             bool prevOk = capPrevCount == cnt;
-            for (int si = 0; si < solvers.Count; si++) CaptureRegion(solvers[si], tr, dt, idt, prevOk);
+            capVelIdt = idt; capVelReady = false;
+            CaptureNipples(tr);
+            // the same two vectors for every region
+            Vector3 upL = tr.InverseTransformDirection(Vector3.up).normalized;
+            Vector3 fwdL = avatarRef != null
+                ? tr.InverseTransformDirection(avatarRef.transform.forward).normalized : Vector3.forward;
+            for (int si = 0; si < solvers.Count; si++) CaptureRegion(solvers[si], tr, dt, idt, prevOk, ps, upL, fwdL);
             for (int c = 0; c < capCount; c++) capPrevA[c] = capA[c];
             capPrevCount = capCount;
         }
 
+        float capVelIdt;
+        bool capVelReady;
+
+        // The breast-bone rays, in proxy-local space: every region reads the same ones and only
+        // picks by distance. A bone without a pair, or with no length, is not a ray.
+        void CaptureNipples(Transform tr)
+        {
+            nipLCount = 0;
+            if (nipTip == null || nipBase == null) return;
+            if (nipPosL == null || nipPosL.Length < nipTip.Length)
+            { nipPosL = new Vector3[nipTip.Length]; nipDirL = new Vector3[nipTip.Length]; }
+            for (int k = 0; k < nipTip.Length; k++)
+            {
+                if (nipTip[k] == null || nipBase[k] == null) continue;
+                Vector3 tp = nipTip[k].position;
+                Vector3 o = tr.InverseTransformPoint(tp);
+                Vector3 d = tr.InverseTransformDirection(tp - nipBase[k].position);
+                if (d.sqrMagnitude < 1e-10f) continue;
+                nipPosL[nipLCount] = o; nipDirL[nipLCount] = d.normalized; nipLCount++;
+            }
+        }
+
         // Per region: its own flesh motion, its own picked ripple points, the nipple rays
         // near it, and whether a collider is touching it.
-        void CaptureRegion(RegionSolver s, Transform tr, float dt, float idt, bool prevOk)
+        void CaptureRegion(RegionSolver s, Transform tr, float dt, float idt, bool prevOk, float ps, Vector3 upL, Vector3 fwdL)
         {
             FieldContext ctx = s.ctx;
             int[] si = s.sampleIdx;
+            // A region that is not solved (Field Mix 0, no sources) only needs its centroid kept
+            // moving, so the speed, acceleration and jerk are right the frame it is switched on.
+            // The marker dots of the debug views want the rest.
+            bool full = s.live || showOrigins || debugDraw;
             // flesh motion, proxy-local. The proxy is parented to the renderer, so a
             // proxy-local centroid does not move when the body does, so the derivative has
             // to be taken in world space and brought back into local axes, or every
@@ -1932,18 +2069,22 @@ namespace SoftBodySuite.Field
                 // the sum in float locals: the same adds in the same order as `lc += v`, without
                 // a Vector3 copied in and out of each one (Mono does not inline those away)
                 float sx = 0f, sy = 0f, sz = 0f;
+                Vector3[] bv = bakedVerts;
                 for (int i = 0; i < si.Length; i++)
                 {
-                    Vector3 p = bakedVerts[si[i]];
+                    Vector3 p = bv[si[i]];
                     sx += p.x; sy += p.y; sz += p.z;
                 }
                 float cn = si.Length;
                 lc = new Vector3(sx / cn, sy / cn, sz / cn);
-                int stride = Mathf.Max(1, si.Length / 128);
-                for (int i = 0; i < si.Length; i += stride)
+                if (full)
                 {
-                    float d2 = (bakedVerts[si[i]] - lc).sqrMagnitude;
-                    if (d2 > rr) rr = d2;
+                    int stride = Mathf.Max(1, si.Length / 128);
+                    for (int i = 0; i < si.Length; i += stride)
+                    {
+                        float d2 = (bakedVerts[si[i]] - lc).sqrMagnitude;
+                        if (d2 > rr) rr = d2;
+                    }
                 }
             }
             Vector3 wc = tr.TransformPoint(lc);
@@ -1952,6 +2093,7 @@ namespace SoftBodySuite.Field
             Vector3 jerkW = s.motionPrimed ? (accW - s.prevAcc) * idt : Vector3.zero;
             s.prevCentroidW = wc; s.prevVel = velW; s.prevAcc = accW; s.motionPrimed = true;
             ctx.fleshCentroid = lc;
+            if (!full) return;
 
             // ripple start points: this region's picks, and the breast-bone rays near it
             int pc = 0;
@@ -1961,22 +2103,18 @@ namespace SoftBodySuite.Field
                     if (rpts[k] >= 0 && rpts[k] < bakedVerts.Length) ctx.pickPts[pc++] = bakedVerts[rpts[k]];
             ctx.pickCount = pc;
             int nc = 0;
-            if (nipTip != null)
-                for (int k = 0; k < nipTip.Length && nc < ctx.nipO.Length; k++)
-                {
-                    if (nipTip[k] == null || nipBase[k] == null) continue;
-                    Vector3 o = tr.InverseTransformPoint(nipTip[k].position);
-                    Vector3 d = tr.InverseTransformDirection(nipTip[k].position - nipBase[k].position);
-                    if (d.sqrMagnitude < 1e-10f) continue;
-                    // bones far from this paint belong to another body part
-                    if ((o - lc).magnitude > 3f * Mathf.Max(ctx.regionRadius, 0.02f)) continue;
-                    ctx.nipO[nc] = o; ctx.nipD[nc] = d.normalized; nc++;
-                }
+            float nipReach = 3f * Mathf.Max(ctx.regionRadius, 0.02f);
+            for (int k = 0; k < nipLCount && nc < ctx.nipO.Length; k++)
+            {
+                Vector3 o = nipPosL[k];
+                // bones far from this paint belong to another body part
+                if ((o - lc).magnitude > nipReach) continue;
+                ctx.nipO[nc] = o; ctx.nipD[nc] = nipDirL[k]; nc++;
+            }
             ctx.nipCount = nc;
             ctx.fleshVel = tr.InverseTransformVector(velW);
-            ctx.upLocal = tr.InverseTransformDirection(Vector3.up).normalized;
-            ctx.fwdLocal = avatarRef != null
-                ? tr.InverseTransformDirection(avatarRef.transform.forward).normalized : Vector3.forward;
+            ctx.upLocal = upL;
+            ctx.fwdLocal = fwdL;
             ctx.fleshAcc = tr.InverseTransformVector(accW);
             ctx.fleshJerk = tr.InverseTransformVector(jerkW);
             // how far the flesh would lag this frame if it did not follow at all: the
@@ -1986,22 +2124,156 @@ namespace SoftBodySuite.Field
             // relative collider/flesh speed while overlapping this region: the "was that a
             // slap or a rest" number. Capsule A-ends are enough: a capsule that rotates about
             // its own axis is not a hit.
-            float rel = 0f;
             bool overlap = false;
             float reach = Mathf.Sqrt(rr) * 1.15f;
             for (int c = 0; c < capCount; c++)
             {
+                // a capsule is never closer to the centroid than its midpoint less half its
+                // length: far ones are skipped before the exact test (the margin is far
+                // above the float error of either side)
+                float mx = lc.x - capMid[c].x, my = lc.y - capMid[c].y, mz = lc.z - capMid[c].z;
+                float lim = capHalf[c] + capR[c] + reach + 0.001f;
+                if (mx * mx + my * my + mz * mz > lim * lim) continue;
                 Vector3 cp = ClosestOnSegment(capA[c], capB[c], lc);
-                if ((lc - cp).magnitude < capR[c] + reach) overlap = true;
-                if (prevOk && c < capPrevCount)
+                if ((lc - cp).magnitude < capR[c] + reach) { overlap = true; break; }
+            }
+            float rel = 0f;
+            if (overlap && prevOk)
+            {
+                if (!capVelReady)
                 {
-                    Vector3 cv = (capA[c] - capPrevA[c]) * idt;
-                    float rs = (cv - ctx.fleshVel).magnitude;
+                    for (int c = 0; c < capPrevCount; c++) capVel[c] = (capA[c] - capPrevA[c]) * capVelIdt;
+                    capVelReady = true;
+                }
+                for (int c = 0; c < capCount && c < capPrevCount; c++)
+                {
+                    float rs = (capVel[c] - ctx.fleshVel).magnitude;
                     if (rs > rel) rel = rs;
                 }
             }
             ctx.relSpeed = overlap ? rel : 0f;
             ctx.overlapping = overlap;
+
+            if (s.live) ApplyCapsules(s, lc, si != null && si.Length > 0, rr, ps);
+        }
+
+        // Gives the region's collider the capsules that can reach it. A node can only be inside a
+        // capsule whose broadphase sphere (the one InsideAnalytic tests first) holds it, and the
+        // nearest-surface and ray queries only ever see a primitive that close to the node (the
+        // exits are thrown away past FieldCollider.SELF_RANGE, 0.10 m), so with CullSlack metres to
+        // spare around the region the rest change nothing. Capsules are kept in their order.
+        // A region that keeps none still gets one tiny capsule far away: FieldCollider.Any, which
+        // decides whether the contact sources run at all, stays what it was for the whole body.
+        void ApplyCapsules(RegionSolver s, Vector3 lc, bool haveCentre, float rr, float ps)
+        {
+            FieldCollider col = s.col;
+            int keep = 0, drop = 0;
+            float R = 0f;
+            bool cull = cullCapsules && haveCentre && capAnyFull && capCount >= CullMinCaps;
+            if (cull)
+            {
+                R = Mathf.Sqrt(rr) * 1.3f + CullSlack / ps;
+                for (int c = 0; c < capCount; c++)
+                {
+                    if (!capValid[c] || capR[c] <= 0f) continue;
+                    float dx = lc.x - capMid[c].x, dy = lc.y - capMid[c].y, dz = lc.z - capMid[c].z;
+                    float lim = capReach[c] + R;
+                    if (!(dx * dx + dy * dy + dz * dz > lim * lim)) keep++; else drop++;
+                }
+            }
+            if (drop == 0)
+            {
+                col.SetCapsules(capA, capB, capR, capValid, capLimb, capCount);
+                s.ctx.capsNear = capAnyFull;
+                return;
+            }
+            int want = keep + 1;
+            if (s.cA == null || s.cA.Length < want)
+            {
+                int cap = Mathf.Max(want, 16);
+                s.cA = new Vector3[cap]; s.cB = new Vector3[cap]; s.cR = new float[cap];
+                s.cV = new bool[cap]; s.cL = new bool[cap];
+            }
+            int w = 0;
+            for (int c = 0; c < capCount; c++)
+            {
+                if (!capValid[c] || capR[c] <= 0f) continue;
+                float dx = lc.x - capMid[c].x, dy = lc.y - capMid[c].y, dz = lc.z - capMid[c].z;
+                float lim = capReach[c] + R;
+                if (dx * dx + dy * dy + dz * dz > lim * lim) continue;
+                s.cA[w] = capA[c]; s.cB[w] = capB[c]; s.cR[w] = capR[c]; s.cV[w] = true; s.cL[w] = capLimb[c];
+                w++;
+            }
+            if (w == 0)
+            {
+                Vector3 far = new Vector3(1e6f, 1e6f, 1e6f);
+                s.cA[0] = far; s.cB[0] = far; s.cR[0] = 0.001f; s.cV[0] = true; s.cL[0] = false;
+                w = 1;
+            }
+            col.SetCapsules(s.cA, s.cB, s.cR, s.cV, s.cL, w);
+            s.ctx.capsNear = keep > 0;
+            if (ckCullDue) CullCheck(s, keep > 0 ? w : 0, lc);
+        }
+
+        // 'field capsule cull': the node tests a region's collider answers with the capsules it
+        // was given, against a collider holding every capsule: inside test, conform and a ray along
+        // the normal. Probes are the cage as the last solve left it, the same pressed 2 cm into the
+        // surface, and the axis of every capsule the region kept (a node inside one of those is where
+        // a dropped capsule could still matter). Everything must come back identical.
+        void CullCheck(RegionSolver s, int kept, Vector3 lc)
+        {
+            if (cullChecks >= 8) { ckCullDue = false; return; }
+            DeformField f = s.field;
+            if (f == null || f.n == 0 || f.pos == null || f.nrm == null) return;
+            ckCullDue = false;
+            cullChecks++;
+            if (s.colRef == null) s.colRef = new FieldCollider();
+            s.colRef.SetCapsules(capA, capB, capR, capValid, capLimb, capCount);
+            float largest = 0f;
+            int bad = 0, probes = 0;
+            for (int i = 0; i < f.n; i++)
+            {
+                Vector3 nn = f.nrm[i];
+                if (CullProbe(s, f.pos[i], nn, ref largest)) bad++;
+                if (CullProbe(s, f.pos[i] - nn * 0.02f, nn, ref largest)) bad++;
+                probes += 2;
+            }
+            for (int k = 0; k < kept; k++)
+            {
+                Vector3 mid = (s.cA[k] + s.cB[k]) * 0.5f;
+                Vector3 toward = (lc - mid).normalized;
+                if (CullProbe(s, mid, toward, ref largest)) bad++;
+                if (CullProbe(s, s.cA[k], toward, ref largest)) bad++;
+                if (CullProbe(s, mid + toward * (s.cR[k] * 0.5f), toward, ref largest)) bad++;
+                probes += 3;
+            }
+            SoftBodySuite.Field.FieldDiag.Check("[SoftBody] pass2 check 'field capsule cull': " + bad + " of " + probes
+                + " differ (largest " + largest.ToString("G6", System.Globalization.CultureInfo.InvariantCulture) + " m)");
+        }
+
+        // true when the culled and the full collider answer differently at q
+        bool CullProbe(RegionSolver s, Vector3 q, Vector3 nn, ref float largest)
+        {
+            float d1, d2, p1, p2; Vector3 cp1, cp2, cn1, cn2, cf1, cf2;
+            bool h1 = s.col.InsideAnalytic(q, out d1, out cp1, out cn1);
+            bool h2 = s.colRef.InsideAnalytic(q, out d2, out cp2, out cn2);
+            bool d = h1 != h2;
+            if (!d && h1) d = CkVec(cp1, cp2, ref largest) | CkVec(cn1, cn2, ref largest) | CkDiff(d1, d2, ref largest);
+            bool c1 = s.col.Conform(q, nn, 0.005f, out cf1, out p1);
+            bool c2 = s.colRef.Conform(q, nn, 0.005f, out cf2, out p2);
+            d |= c1 != c2;
+            if (!d && c1) d = CkVec(cf1, cf2, ref largest) | CkDiff(p1, p2, ref largest);
+            float t1, t2; Vector3 hp1, hp2, hn1, hn2;
+            bool r1 = s.col.Ray(q, nn, 0f, out t1, out hp1, out hn1);
+            bool r2 = s.colRef.Ray(q, nn, 0f, out t2, out hp2, out hn2);
+            d |= r1 != r2;
+            if (!d && r1) d = CkVec(hp1, hp2, ref largest) | CkVec(hn1, hn2, ref largest) | CkDiff(t1, t2, ref largest);
+            return d;
+        }
+
+        static bool CkVec(Vector3 a, Vector3 b, ref float largest)
+        {
+            return CkDiff(a.x, b.x, ref largest) | CkDiff(a.y, b.y, ref largest) | CkDiff(a.z, b.z, ref largest);
         }
 
         // Reduce every referenced collider mesh once to auto-fitted bone capsules: no
@@ -2014,16 +2286,9 @@ namespace SoftBodySuite.Field
             regBounds.Clear();
             if (sampleIdx != null && sampleIdx.Length > 0)
             {
-                Vector3 cen = Vector3.zero;
-                for (int i = 0; i < sampleIdx.Length; i++) cen += bakedVerts[sampleIdx[i]];
-                cen /= sampleIdx.Length;
-                float rr = 0f;
-                for (int i = 0; i < sampleIdx.Length; i++)
-                {
-                    float d = (bakedVerts[sampleIdx[i]] - cen).sqrMagnitude;
-                    if (d > rr) rr = d;
-                }
-                regBounds.Add(new Vector4(cen.x, cen.y, cen.z, Mathf.Sqrt(rr) + 0.14f));
+                Vector4 rb = RegionSphere(bakedVerts, sampleIdx);
+                regBounds.Add(rb);
+                if (ckBndDue) BoundsCheck(rb);
             }
 
             // Built once per paint in ResolveRegions, not per frame. MeshProxy rebuilds this
@@ -2060,6 +2325,44 @@ namespace SoftBodySuite.Field
                 }
                 cloud.UpdateFrame(tr, regBounds);
             }
+        }
+
+        // The sphere round every painted vert (centroid, farthest vert + 14 cm) the mesh colliders
+        // are culled against. The sums run in float locals, in the order the Vector3 operators
+        // did them; RegionSphereRef is the operator version.
+        static Vector4 RegionSphere(Vector3[] v, int[] idx)
+        {
+            float sx = 0f, sy = 0f, sz = 0f;
+            for (int i = 0; i < idx.Length; i++)
+            {
+                Vector3 p = v[idx[i]];
+                sx += p.x; sy += p.y; sz += p.z;
+            }
+            float cn = idx.Length;
+            float cx = sx / cn, cy = sy / cn, cz = sz / cn;
+            float rr = 0f;
+            for (int i = 0; i < idx.Length; i++)
+            {
+                Vector3 p = v[idx[i]];
+                float dx = p.x - cx, dy = p.y - cy, dz = p.z - cz;
+                float d = dx * dx + dy * dy + dz * dz;
+                if (d > rr) rr = d;
+            }
+            return new Vector4(cx, cy, cz, Mathf.Sqrt(rr) + 0.14f);
+        }
+
+        static Vector4 RegionSphereRef(Vector3[] v, int[] idx)
+        {
+            Vector3 cen = Vector3.zero;
+            for (int i = 0; i < idx.Length; i++) cen += v[idx[i]];
+            cen /= idx.Length;
+            float rr = 0f;
+            for (int i = 0; i < idx.Length; i++)
+            {
+                float d = (v[idx[i]] - cen).sqrMagnitude;
+                if (d > rr) rr = d;
+            }
+            return new Vector4(cen.x, cen.y, cen.z, Mathf.Sqrt(rr) + 0.14f);
         }
 
         // ==================================================================
@@ -2295,16 +2598,29 @@ namespace SoftBodySuite.Field
         // ---- the verts the field can move ----
 
         // every region's projection targets, handed to DispTouch (it rebuilds only on a change)
+        // A region whose Field Mix is 0 (or that has no sources) is not solved, so it neither
+        // writes the displacement nor reads the body: it is left out of both sets until it is
+        // live again, and the first frames after that run the whole-array loops (see DispTouch).
+        // Same test as the solve's old one, read once here so both agree for the whole frame.
+        static bool RegionIsLive(RegionSolver r)
+        {
+            return r.cage != null && r.tuned != null && !(r.tuned.sfxMix <= 0f)
+                && r.registry != null && r.registry.Count != 0;
+        }
+
         void RefreshTouch()
         {
             int n = solvers.Count;
             if (touchSrc.Length < n) touchSrc = new int[n][];
-            for (int i = 0; i < n; i++)
-                touchSrc[i] = solvers[i].cage != null ? solvers[i].cage.ProjVerts : null;
-            touch.Refresh(touchSrc, n, bakedVerts.Length);
             if (bindSrc.Length < n) bindSrc = new int[n][];
             for (int i = 0; i < n; i++)
-                bindSrc[i] = solvers[i].cage != null ? solvers[i].cage.BindVerts : null;
+            {
+                RegionSolver r = solvers[i];
+                r.live = RegionIsLive(r);
+                touchSrc[i] = r.live ? r.cage.ProjVerts : null;
+                bindSrc[i] = r.live ? r.cage.BindVerts : null;
+            }
+            touch.Refresh(touchSrc, n, bakedVerts.Length);
             gather.Refresh(bindSrc, n, bakedVerts.Length);
         }
 
@@ -2365,7 +2681,8 @@ namespace SoftBodySuite.Field
             for (int si = 0; si < solvers.Count; si++)
             {
                 SoftBodySuite.Jello.RemeshCage c = solvers[si].cage;
-                if (c == null || c.simBaked == null) continue;
+                // a region that is not solved reads nothing: its bind verts are not in the copy
+                if (c == null || c.simBaked == null || !solvers[si].live) continue;
                 int n = c.simBaked.Length;
                 Vector3[] a = new Vector3[n], b = new Vector3[n], a2 = new Vector3[n], b2 = new Vector3[n];
                 c.InterpBakedRef(bakedVerts, nrmIn, a, b);
@@ -2417,6 +2734,101 @@ namespace SoftBodySuite.Field
                 if (a > tol) { bad++; if (a > largest) largest = a; }
             }
             SoftBodySuite.Field.FieldDiag.Check("[SoftBody] pass2 check 'field bounds': " + bad + " of " + (v.Length + 6)
+                + " differ (largest " + largest.ToString("G6", System.Globalization.CultureInfo.InvariantCulture) + " m)");
+        }
+
+        // 'field solve clear': the solve now zeroes only the verts that can hold a displacement
+        // (DispTouch.idx) when the array is known to be zero everywhere else. On a copy of the
+        // array as the solve is about to find it, the sparse clear is run and the whole copy must
+        // be zero, which is what the old whole-array clear left. With the whole-array loops on
+        // (idx null) there is nothing to compare, and the check waits for a frame with the sparse one.
+        static int clrChecks;
+        bool ckClrDue;
+        Vector3[] ckClr;
+
+        void ClearCheck(Vector3[] target, int[] idx)
+        {
+            if (idx == null) return;
+            ckClrDue = false;
+            if (clrChecks >= 8) { ckClr = null; return; }   // another mesh took the last one
+            clrChecks++;
+            int nd = target.Length;
+            if (ckClr == null || ckClr.Length != nd) ckClr = new Vector3[nd];
+            System.Array.Copy(target, ckClr, nd);
+            ClearSparse(ckClr, idx);
+            float largest = 0f;
+            int bad = 0;
+            for (int i = 0; i < nd; i++)
+            {
+                Vector3 v = ckClr[i];
+                bool d = CkDiff(0f, v.x, ref largest) | CkDiff(0f, v.y, ref largest) | CkDiff(0f, v.z, ref largest);
+                if (d) bad++;
+            }
+            SoftBodySuite.Field.FieldDiag.Check("[SoftBody] pass2 check 'field solve clear': " + bad + " of " + nd
+                + " differ (largest " + largest.ToString("G6", System.Globalization.CultureInfo.InvariantCulture) + " m)");
+            if (clrChecks >= 8) ckClr = null;
+        }
+
+        // 'field sum': the limiter and the (contact + wave + guard) * mix sum, per component,
+        // against the Vector3 operator version on copies of the same three buckets. The solve
+        // may be on the worker, so the line is handed to the main thread (FlushPendingCheck).
+        static int sumChecks;
+        string pendingCk;
+        Vector3[] ckSumC, ckSumW, ckSumG, ckSumD;
+
+        Vector3[] SumCheckBegin(RegionSolver s)
+        {
+            int n = s.field.n;
+            if (ckSumC == null || ckSumC.Length != n)
+            { ckSumC = new Vector3[n]; ckSumW = new Vector3[n]; ckSumG = new Vector3[n]; ckSumD = new Vector3[n]; }
+            System.Array.Copy(s.field.dispContact, ckSumC, n);
+            System.Array.Copy(s.field.dispWave, ckSumW, n);
+            System.Array.Copy(s.field.dispGuard, ckSumG, n);
+            return ckSumC;
+        }
+
+        void SumCheckEnd(RegionSolver s, Vector3[] ckC, Vector3[] sd, float cap, float mix)
+        {
+            int n = s.field.n;
+            sumChecks++;
+            SumDispRef(ckC, ckSumW, ckSumG, ckSumD, n, cap, mix);
+            float largest = 0f;
+            int bad = 0;
+            for (int i = 0; i < n; i++)
+            {
+                Vector3 a = ckSumD[i], b = sd[i], c = ckC[i], d = s.field.dispContact[i];
+                bool x = CkDiff(a.x, b.x, ref largest) | CkDiff(a.y, b.y, ref largest) | CkDiff(a.z, b.z, ref largest)
+                       | CkDiff(c.x, d.x, ref largest) | CkDiff(c.y, d.y, ref largest) | CkDiff(c.z, d.z, ref largest);
+                if (x) bad++;
+            }
+            pendingCk = "[SoftBody] pass2 check 'field sum': " + bad + " of " + n
+                + " differ (largest " + largest.ToString("G6", System.Globalization.CultureInfo.InvariantCulture) + " m)";
+            if (sumChecks >= 8) { ckSumC = null; ckSumW = null; ckSumG = null; ckSumD = null; }
+        }
+
+        void FlushPendingCheck()
+        {
+            if (pendingCk == null) return;
+            string m = System.Threading.Interlocked.Exchange(ref pendingCk, null);
+            if (m == null) return;
+            SoftBodySuite.Field.FieldDiag.Check(m);
+        }
+
+        // 'field cloud bounds': the sphere the mesh colliders are culled against, per component,
+        // against the Vector3 operator version.
+        static int bndChecks;
+        bool ckBndDue;
+
+        void BoundsCheck(Vector4 got)
+        {
+            ckBndDue = false;
+            if (bndChecks >= 8) return;   // another mesh took the last one
+            bndChecks++;
+            Vector4 want = RegionSphereRef(bakedVerts, sampleIdx);
+            float largest = 0f;
+            bool d = CkDiff(want.x, got.x, ref largest) | CkDiff(want.y, got.y, ref largest)
+                   | CkDiff(want.z, got.z, ref largest) | CkDiff(want.w, got.w, ref largest);
+            SoftBodySuite.Field.FieldDiag.Check("[SoftBody] pass2 check 'field cloud bounds': " + (d ? 1 : 0) + " of 1"
                 + " differ (largest " + largest.ToString("G6", System.Globalization.CultureInfo.InvariantCulture) + " m)");
         }
 

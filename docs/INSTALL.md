@@ -78,8 +78,13 @@ If your VNyan folder is write-protected, Windows will ask for admin rights for t
 
 ## Updating
 
-Run the new `install.bat`, or replace the files in both folders while VNyan is closed. Settings are
-stored separately (see below) and survive updates.
+From 3.3 on, the window tells you when a new version is out: a green **Update** button appears in the
+header. Press it, then **Install update**. It downloads and checks the update, and puts it in place
+when you close VNyan (Windows may ask once for permission if VNyan is in Program Files). The next
+start says "Updated to ...". If anything goes wrong it tells you why and links the release page.
+
+You can always update by hand instead: run the new `install.bat`, or replace the files in both
+folders while VNyan is closed. Settings are stored separately (see below) and survive updates.
 
 ## Going back to the classic suite
 

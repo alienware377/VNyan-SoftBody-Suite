@@ -81,15 +81,19 @@ namespace SoftBodySuite.Field
             CageGraph g = new CageGraph();
             g.n = n; g.rest = rest;
 
-            // dedupe on a packed (lo,hi) key, the same trick RemeshCage.EdgeTris uses
-            HashSet<long> seen = new HashSet<long>();
+            // dedupe on a packed (lo,hi) key, keeping the order each edge is first met in. The
+            // table is open addressing: no triangle can pack to 0 (that would need lo = hi = 0).
+            int want = 16; while (want <= tris.Length) want <<= 1;
+            long[] seen = new long[want];
+            int mask = want - 1;
             int[] deg = new int[n];
-            List<long> edges = new List<long>(tris.Length);
+            long[] edges = new long[tris.Length];
+            int ne = 0;
             for (int t = 0; t + 2 < tris.Length; t += 3)
             {
-                AddEdge(seen, edges, deg, tris[t], tris[t + 1]);
-                AddEdge(seen, edges, deg, tris[t + 1], tris[t + 2]);
-                AddEdge(seen, edges, deg, tris[t + 2], tris[t]);
+                AddEdge(seen, mask, edges, ref ne, deg, tris[t], tris[t + 1]);
+                AddEdge(seen, mask, edges, ref ne, deg, tris[t + 1], tris[t + 2]);
+                AddEdge(seen, mask, edges, ref ne, deg, tris[t + 2], tris[t]);
             }
 
             g.nbrStart = new int[n + 1];
@@ -99,7 +103,7 @@ namespace SoftBodySuite.Field
             g.nbrLen = new float[total];
             int[] fill = new int[n];
             float sum = 0f;
-            for (int e = 0; e < edges.Count; e++)
+            for (int e = 0; e < ne; e++)
             {
                 int a = (int)(edges[e] >> 32), b = (int)(edges[e] & 0xFFFFFFFFL);
                 float len = (rest[a] - rest[b]).magnitude;
@@ -108,17 +112,23 @@ namespace SoftBodySuite.Field
                 int pb = g.nbrStart[b] + fill[b]++; g.nbrIdx[pb] = a; g.nbrLen[pb] = len;
                 sum += len;
             }
-            g.meanEdge = edges.Count > 0 ? sum / edges.Count : 0.008f;
+            g.meanEdge = ne > 0 ? sum / ne : 0.008f;
             return g;
         }
 
-        static void AddEdge(HashSet<long> seen, List<long> edges, int[] deg, int a, int b)
+        static void AddEdge(long[] seen, int mask, long[] edges, ref int ne, int[] deg, int a, int b)
         {
             if (a == b) return;
             int lo = a < b ? a : b, hi = a < b ? b : a;
             long key = ((long)lo << 32) | (uint)hi;
-            if (!seen.Add(key)) return;
-            edges.Add(key); deg[lo]++; deg[hi]++;
+            int s = (int)((ulong)key * 11400714819323198485UL >> 32) & mask;
+            while (seen[s] != 0)
+            {
+                if (seen[s] == key) return;
+                s = (s + 1) & mask;
+            }
+            seen[s] = key;
+            edges[ne++] = key; deg[lo]++; deg[hi]++;
         }
 
         public void SetGraph(CageGraph graph)

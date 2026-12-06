@@ -22,4 +22,5 @@
 -reference:"C:\Program Files\VNyan\VNyan_Data\Managed\Newtonsoft.Json.dll"
 -reference:"C:\Program Files\VNyan\VNyan_Data\Managed\UnityEngine.AnimationModule.dll"
 -reference:"C:\Program Files\VNyan\VNyan_Data\Managed\UnityEngine.PhysicsModule.dll"
+-unsafe
 -recurse:"Scripts\*.cs"

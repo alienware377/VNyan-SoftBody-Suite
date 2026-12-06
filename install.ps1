@@ -32,6 +32,147 @@ function Stop-Here([int]$code) {
 }
 
 # ---- find VNyan by itself (it has no installer, so there is no fixed place to look) ----
+# ---- plugin versions, read from the DLL file without loading it ----
+# Returns a [version], or $null when the version can't be told.
+function Get-VNyanPluginVersion([string]$dll) {
+    try {
+        if (-not $dll -or -not (Test-Path -LiteralPath $dll -PathType Leaf)) { return $null }
+        # newer builds carry their version as the file's product version, shown as "v1.2.2"
+        $pv = [string](Get-Item -LiteralPath $dll).VersionInfo.ProductVersion
+        if ($pv -cmatch '^v?([0-9]+\.[0-9]+\.[0-9]+)(?:[-+].*)?$') {
+            $v = [version]$Matches[1]
+            if ($v -gt [version]'0.0.0') { return $v }
+        }
+    } catch {}
+    return (Read-VNyanVersionLiteral $dll)
+}
+
+# Older builds have no product version. Their VERSION constant sits in the DLL's user-string
+# heap as an entry that is exactly "vX.Y.Z"; a version inside a longer sentence is ignored.
+# Two different candidates means the answer is unknown.
+function Read-VNyanVersionLiteral([string]$dll) {
+    try {
+        $fs = New-Object System.IO.FileStream($dll, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
+        try {
+            $b = New-Object byte[] ([int]$fs.Length)
+            $n = 0
+            while ($n -lt $b.Length) {
+                $r = $fs.Read($b, $n, $b.Length - $n)
+                if ($r -le 0) { break }
+                $n += $r
+            }
+        } finally { $fs.Dispose() }
+        if ($n -ne $b.Length -or $b.Length -lt 512) { return $null }
+        if ($b[0] -ne 0x4D -or $b[1] -ne 0x5A) { return $null }
+        $pe = [BitConverter]::ToInt32($b, 0x3C)
+        if ($pe -lt 0 -or $pe + 24 -gt $b.Length -or [BitConverter]::ToUInt32($b, $pe) -ne 0x4550) { return $null }
+        $nsec = [int][BitConverter]::ToUInt16($b, $pe + 6)
+        $osz = [int][BitConverter]::ToUInt16($b, $pe + 20)
+        $opt = $pe + 24
+        $magic = [BitConverter]::ToUInt16($b, $opt)
+        if ($magic -eq 0x10B) { $dd = $opt + 96 } elseif ($magic -eq 0x20B) { $dd = $opt + 112 } else { return $null }
+        $clr = [int64][BitConverter]::ToUInt32($b, $dd + 112)
+        if ($clr -eq 0) { return $null }
+        $secs = @()
+        for ($i = 0; $i -lt $nsec; $i++) {
+            $o = $opt + $osz + 40 * $i
+            $secs += , @([int64][BitConverter]::ToUInt32($b, $o + 8), [int64][BitConverter]::ToUInt32($b, $o + 12), [int64][BitConverter]::ToUInt32($b, $o + 16), [int64][BitConverter]::ToUInt32($b, $o + 20))
+        }
+        $r2o = {
+            param([int64]$rva)
+            foreach ($s in $secs) {
+                if ($rva -ge $s[1] -and $rva -lt $s[1] + [Math]::Max($s[0], $s[2])) { return [int]($rva - $s[1] + $s[3]) }
+            }
+            return -1
+        }
+        $co = & $r2o $clr
+        if ($co -lt 0 -or $co + 16 -gt $b.Length) { return $null }
+        $mo = & $r2o ([int64][BitConverter]::ToUInt32($b, $co + 8))
+        if ($mo -lt 0 -or $mo + 20 -gt $b.Length -or [BitConverter]::ToUInt32($b, $mo) -ne 0x424A5342) { return $null }
+        $p = $mo + 16 + [int][BitConverter]::ToUInt32($b, $mo + 12) + 2
+        $ns = [int][BitConverter]::ToUInt16($b, $p)
+        $p += 2
+        $us = -1
+        $usSize = 0
+        for ($i = 0; $i -lt $ns; $i++) {
+            $off = [int][BitConverter]::ToUInt32($b, $p)
+            $sz = [int][BitConverter]::ToUInt32($b, $p + 4)
+            $p += 8
+            $start = $p
+            $name = ''
+            while ($b[$p] -ne 0) {
+                $name += [char]$b[$p]
+                $p++
+                if ($name.Length -gt 32) { return $null }
+            }
+            $p = $start + (($name.Length + 4) -band -4)
+            if ($name -ceq '#US') { $us = $mo + $off; $usSize = $sz }
+        }
+        if ($us -lt 0 -or $us + $usSize -gt $b.Length) { return $null }
+        $found = @{}
+        $p = $us + 1
+        $end = $us + $usSize
+        while ($p -lt $end) {
+            $c = [int]$b[$p]
+            if ($c -lt 0x80) { $len = $c; $hl = 1 }
+            elseif (($c -band 0xC0) -eq 0x80) { $len = (($c -band 0x3F) -shl 8) -bor [int]$b[$p + 1]; $hl = 2 }
+            elseif (($c -band 0xE0) -eq 0xC0) { $len = (($c -band 0x1F) -shl 24) -bor ([int]$b[$p + 1] -shl 16) -bor ([int]$b[$p + 2] -shl 8) -bor [int]$b[$p + 3]; $hl = 4 }
+            else { break }
+            if ($len -ge 13 -and $len -le 41 -and ($len % 2) -eq 1 -and $p + $hl + $len -le $end) {
+                $s = [System.Text.Encoding]::Unicode.GetString($b, $p + $hl, $len - 1)
+                if ($s -cmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') { $found[$s] = $true }
+            }
+            $p += $hl + $len
+        }
+        if ($found.Count -eq 1) { return [version](@($found.Keys)[0].Substring(1)) }
+        return $null
+    } catch { return $null }
+}
+
+# ---- Soft Dent needs Material Studio: a short note after install, never blocks ----
+# $assemblies is the VNyan Items\Assemblies folder. Prints nothing when it can't tell.
+function Show-SoftDentNeeds([string]$assemblies) {
+    try {
+        $link = "https://github.com/alienware377/VNyan-Material-Studio"
+        $seen = $false
+        $best = $null
+        if ($assemblies -and (Test-Path -LiteralPath $assemblies -PathType Container)) {
+            foreach ($f in @(Get-ChildItem -LiteralPath $assemblies -Recurse -Filter "MaterialStudio.dll" -File -ErrorAction SilentlyContinue)) {
+                $seen = $true
+                $v = Get-VNyanPluginVersion $f.FullName
+                if ($v -and (($null -eq $best) -or $v -gt $best)) { $best = $v }
+            }
+        }
+        if (-not $seen) {
+            Write-Host ""
+            Write-Host "Heads up: Soft Dent needs Material Studio." -ForegroundColor Yellow
+            Write-Host "Material Studio wasn't found in your VNyan folder. Soft Dent only dents materials that"
+            Write-Host "Material Studio v1.2.0 or newer has set up (the Soft dent tick), so until you add it"
+            Write-Host "nothing will dent. If your avatar's materials already have the dent, you can ignore this."
+            Write-Host "Get Material Studio: $link"
+            Write-Host ""
+        } elseif ($null -eq $best) {
+            return
+        } elseif ($best -lt [version]'1.2.0') {
+            Write-Host ""
+            Write-Host "Heads up: your Material Studio is too old for Soft Dent." -ForegroundColor Yellow
+            Write-Host ("You have Material Studio v{0}. Soft Dent needs v1.2.0 or newer to add the dent." -f $best)
+            Write-Host "Please update it: $link"
+            Write-Host ""
+        } elseif ($best -lt [version]'1.2.2') {
+            Write-Host ""
+            Write-Host ("Tip: you have Material Studio v{0}. It works with Soft Dent." -f $best) -ForegroundColor Gray
+            Write-Host "For a faster dent, update to v1.2.2 or newer, then use Lock again next to Soft dent." -ForegroundColor Gray
+            Write-Host "Update it here: $link" -ForegroundColor Gray
+            Write-Host ""
+        } else {
+            Write-Host ""
+            Write-Host ("Material Studio v{0} found, so Soft Dent can add its dent." -f $best) -ForegroundColor Gray
+            Write-Host ""
+        }
+    } catch {}
+}
+
 function Find-VNyan {
     $found = New-Object System.Collections.Generic.List[string]
     $add = {
@@ -288,10 +429,10 @@ Write-Host ""
 Write-Host "Done!" -ForegroundColor Cyan
 Write-Host "Start VNyan, open Soft Body Suite from the plugins menu and switch On at the top."
 if ($payloads.Contains("SoftDent")) {
-    Write-Host "Soft Dent (fingers pressing into the body) is installed too. It needs Material Studio"
-    Write-Host "to add the dent to your Poiyomi skin materials; see docs\SOFTDENT.md."
+    Write-Host "Soft Dent (fingers pressing into the body) is installed too; see docs\SOFTDENT.md."
 }
 Write-Host "Your classic Soft Body Suite settings are brought over automatically the first time"
 Write-Host "(they are only read, never changed, so the classic suite still works if you go back)."
 Write-Host "Docs: https://github.com/alienware377/VNyan-SoftBody-Suite"
+if ($payloads.Contains("SoftDent")) { Show-SoftDentNeeds $assemblies }
 Stop-Here 0

@@ -9,6 +9,17 @@ nested/overlapping bone chains, dense sub-millimeter detail geometry, and any `.
 without re-rigging. Blendshapes and face tracking keep working, because everything happens
 after the skinning bake.
 
+## What's new in 3.3
+
+- Much faster. With every Field effect on, one test avatar went from 30 to a steady 60 fps, and two
+  painted regions from 6 to 54 fps. Self Collision, Penetration, Organic, Contact, Push-out Ring,
+  Lift, Squish, Tuck, Clap and Tight fit all cost a fraction of what they did, with the same look.
+- No more freezes when garments attach: they are fitted in the background, a few times faster.
+  Field cages build in about 1 second instead of 4 to 6.
+- One-click updates: when a new version is out, press **Update** in the window header, then
+  **Install update**. It installs itself when you close VNyan.
+- Soft Dent is faster too (see the Soft Dent guide).
+
 ## What's new in 3.2
 
 - Soft Dent, a second plugin in the same download: fingers, thumbs and palms press into

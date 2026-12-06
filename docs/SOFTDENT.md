@@ -43,8 +43,13 @@ If the suite's **Wobble** stage has **Clap** and **Clap flesh wave** on, Soft De
 same wave again in the shader, at the same moment and in the same place, with its own lighting,
 so the wave shows on toon shading too. **Clap wave in the shader** sets how deep (1 = as deep as
 the suite's own wave, on top of it; 0 = off). It needs the dent from Material Studio v1.2.0 or
-newer: if Soft Dent says some materials are from an older Material Studio, untick and tick
-**Soft dent** on them once.
+newer: if Soft Dent says some materials are from an older Material Studio, select them in
+Material Studio and click **Lock again** next to **Soft dent**.
+
+Material Studio v1.2.2 builds a faster dent: the shader skips the dent maths for every point
+that no hand is near. Materials locked with an older version keep working; Soft Dent's window
+counts them as "older, slower dent", and **Lock again** in Material Studio v1.2.2 or newer
+upgrades them.
 
 ## Settings
 

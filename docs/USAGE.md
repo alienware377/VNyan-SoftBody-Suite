@@ -374,6 +374,12 @@ performance settings, in one go.
 
 Text boxes in those windows save on **Enter** only: clicking away puts the old text back.
 
+## Updates
+
+When a newer release is out, a green **Update** button shows in the window header. **Install update**
+downloads it, checks it against GitHub, and installs it when you close VNyan. **What's new** opens
+the release page.
+
 ## Troubleshooting tools
 
 - **F10** (or **Show / hide colliders**): collider capsules on the avatar (the Field stage's

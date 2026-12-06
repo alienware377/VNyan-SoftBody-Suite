@@ -926,8 +926,35 @@ namespace SoftBodySuite.Wobble
         public static int clapWaveKick;
         int cwKickSeen = clapWaveKick;
 
+        // ---- numbers worked out once, or only when the shape or a slider changes, so the
+        // per-node output pass can read them instead of working them out every frame
+        float[] clapKc;                         // middle strip x hang x paint: how much of its lobe's motion each node takes
+        int clapGeoVer, clapKcVer = -1;         // clapKc is refilled when the geometry refresh or a slider moved on
+        float clapKcMid = -1f, clapKcHang = -1f;
+        float[] clapH, clapUSpare;              // height along up from the last refresh; clapU kept across a clear
+        int[] clapAnchorVi;                     // mesh vertex of each anchor node
+        // flesh wave, evaluated only where a wave front is: nodes in order of distance, the sum
+        // per node, the finished offset per node (zero outside the fronts), the nodes touched
+        // this frame (so only they are cleared), and the fade with distance for the current slider
+        int[] cwOrder, cwStamp, cwTouched;
+        float[] cwSorted, cwAcc, cwK, cwFadeW;
+        int cwTouchedN, cwStampNow;
+        float cwFadeKey = -1f;
+        // how often the one-time walks along the mesh ran (they must stay at one per region)
+        public static int clapLobeRuns, cwDistRuns;
+        // true = the ripple and the flesh wave use the library sin and exp again (slower; the table
+        // versions differ from them by under a tenth of a micrometre)
+        public static bool clapExactMath;
+        // where the self-checks print; null = FieldDiag.Check (a test can take them instead)
+        internal static System.Action<string> clapCheckSink = null;
+        int clapChkTick, clapOutTick; bool clapGeoChkDue;
+        static int clapGeoChecks, clapOutChecks;
+
         void ClearClap()
         {
+            // the arrays are kept for the next start
+            if (clapU != null) clapUSpare = clapU;
+            ClapWaveClear();
             clapU = null; clapQ[0] = clapQ[1] = clapV[0] = clapV[1] = Vector3.zero;
             clapPrevOk = false; clapTouching = false; clapPen = 0f; clapLat = Vector3.zero;
             // the next sample is treated as a jump, so a centre that went stale while this
@@ -948,24 +975,43 @@ namespace SoftBodySuite.Wobble
         void ClapGeometry(Vector3[] baked, Vector3[] normals, Vector3 up)
         {
             if (clapU == null || clapU.Length != n)
-            { clapU = new float[n]; clapHangT = new float[n]; clapInner = new float[n]; clapSide = new byte[n]; clapStrip = new float[n]; }
-            Vector3 c = Vector3.zero, nf = Vector3.zero; float ws = 0f;
+                clapU = clapUSpare != null && clapUSpare.Length == n ? clapUSpare : new float[n];
+            bool hangNew = clapHangT == null || clapHangT.Length != n;
+            if (hangNew) { clapHangT = new float[n]; clapInner = new float[n]; clapSide = new byte[n]; clapStrip = new float[n]; }
+            if (clapH == null || clapH.Length != n) clapH = new float[n];
+            // the hang is labelled once, in the pose the avatar loads in, so leaning back or
+            // bending over later never swaps which end stays pinned; the lobes are found then too
+            bool label = clapHangRest == null || clapHangRest.Length != n || clapLobe == null || clapLobe.Length != n;
+            bool chk = clapGeoChkDue && !label;
+            clapGeoChkDue = false;
+            if (chk) ClapGeometryRef(baked, normals, up);
+
+            float ccx = 0f, ccy = 0f, ccz = 0f, nfx = 0f, nfy = 0f, nfz = 0f, wsum = 0f;
             for (int i = 0; i < n; i++)
             {
-                float wi = Mathf.Max(0.05f, w[i]);
-                c += baked[idx[i]] * wi; nf += normals[idx[i]] * wi; ws += wi;
+                int vi = idx[i];
+                float wi = w[i];
+                if (0.05f > wi) wi = 0.05f;
+                Vector3 p = baked[vi], q = normals[vi];
+                float t = p.x * wi; ccx = ccx + t; t = p.y * wi; ccy = ccy + t; t = p.z * wi; ccz = ccz + t;
+                t = q.x * wi; nfx = nfx + t; t = q.y * wi; nfy = nfy + t; t = q.z * wi; nfz = nfz + t;
+                wsum = wsum + wi;
             }
-            c /= Mathf.Max(1e-6f, ws);
+            Vector3 c = new Vector3(ccx, ccy, ccz), nf = new Vector3(nfx, nfy, nfz);
+            c /= Mathf.Max(1e-6f, wsum);
             nf -= up * Vector3.Dot(nf, up);
             Vector3 fwd = nf.sqrMagnitude > 1e-10f ? nf.normalized : Vector3.Cross(up, Vector3.right).normalized;
             Vector3 side0 = Vector3.Cross(up, fwd).normalized;
             // the lobes sit side by side, so the widest horizontal spread is the split axis;
             // kept within 35 degrees of square to the facing direction
             float sxx = 0f, sxz = 0f, szz = 0f;
+            float s0x = side0.x, s0y = side0.y, s0z = side0.z, f0x = fwd.x, f0y = fwd.y, f0z = fwd.z;
+            float cmx = c.x, cmy = c.y, cmz = c.z;
             for (int i = 0; i < n; i++)
             {
-                Vector3 d = baked[idx[i]] - c;
-                float a = Vector3.Dot(d, side0), b = Vector3.Dot(d, fwd);
+                Vector3 p = baked[idx[i]];
+                float dx = p.x - cmx, dy = p.y - cmy, dz = p.z - cmz;
+                float a = dx * s0x + dy * s0y + dz * s0z, b = dx * f0x + dy * f0y + dz * f0z;
                 sxx += a * a; sxz += a * b; szz += b * b;
             }
             float ang = Mathf.Clamp(0.5f * Mathf.Atan2(2f * sxz, sxx - szz), -0.61f, 0.61f);
@@ -974,10 +1020,14 @@ namespace SoftBodySuite.Wobble
             if (!fresh && Vector3.Dot(lat, clapLat) < 0f) lat = -lat;
             fwd = (fwd - lat * Vector3.Dot(fwd, lat)).normalized;
 
-            for (int i = 0; i < n; i++) clapU[i] = Vector3.Dot(baked[idx[i]] - c, lat);
-            // the hang is labelled once, in the pose the avatar loads in, so leaning back or
-            // bending over later never swaps which end stays pinned; the lobes are found then too
-            bool label = clapHangRest == null || clapHangRest.Length != n || clapLobe == null || clapLobe.Length != n;
+            float lx = lat.x, ly = lat.y, lz = lat.z, ux = up.x, uy = up.y, uz = up.z;
+            for (int i = 0; i < n; i++)
+            {
+                Vector3 p = baked[idx[i]];
+                float dx = p.x - cmx, dy = p.y - cmy, dz = p.z - cmz;
+                clapU[i] = dx * lx + dy * ly + dz * lz;
+                clapH[i] = p.x * ux + p.y * uy + p.z * uz;
+            }
             if (label) { clapHangRest = new float[n]; ClapLobes(baked); }
             // the lobes keep the names they got in that pose. The split axis only keeps its
             // direction from one refresh to the next, so it can only have turned round when it
@@ -994,21 +1044,29 @@ namespace SoftBodySuite.Wobble
             float abs0 = 0f, abs1 = 0f; int n0 = 0, n1 = 0;
             for (int i = 0; i < n; i++)
             {
-                float u = clapU[i], h = Vector3.Dot(baked[idx[i]], up);
+                float u = clapU[i], h = clapH[i];
                 if ((clapLobe[i] ^ flip) == 0) { clapSide[i] = 0; abs0 += Mathf.Abs(u); n0++; if (h > top0) top0 = h; if (h < bot0) bot0 = h; }
                 else { clapSide[i] = 1; abs1 += Mathf.Abs(u); n1++; if (h > top1) top1 = h; if (h < bot1) bot1 = h; }
             }
             float half0 = n0 > 0 ? abs0 / n0 : 0.05f, half1 = n1 > 0 ? abs1 / n1 : 0.05f;
+            float hv0 = Mathf.Max(0.005f, half0), hv1 = Mathf.Max(0.005f, half1);
+            float dn0 = Mathf.Max(0.01f, top0 - bot0), dn1 = Mathf.Max(0.01f, top1 - bot1);
             for (int i = 0; i < n; i++)
             {
                 bool s0 = clapSide[i] == 0;
-                float top = s0 ? top0 : top1, bot = s0 ? bot0 : bot1, half = Mathf.Max(0.005f, s0 ? half0 : half1);
-                if (label) clapHangRest[i] = Mathf.Clamp01((top - Vector3.Dot(baked[idx[i]], up)) / Mathf.Max(0.01f, top - bot));
-                clapHangT[i] = clapHangRest[i];
-                clapInner[i] = Mathf.Clamp01(1f - Mathf.Abs(clapU[i]) / half);
+                float top = s0 ? top0 : top1, half = s0 ? hv0 : hv1;
+                if (label)
+                {
+                    float t = (top - clapH[i]) / (s0 ? dn0 : dn1);
+                    clapHangRest[i] = t < 0f ? 0f : (t > 1f ? 1f : t);
+                }
+                float au = Mathf.Abs(clapU[i]);
+                float inr = 1f - au / half;
+                clapInner[i] = inr < 0f ? 0f : (inr > 1f ? 1f : inr);
                 float sj = clapSeam[i];
-                clapStrip[i] = sj < 0f ? Mathf.Abs(clapU[i]) : sj;
+                clapStrip[i] = sj < 0f ? au : sj;
             }
+            if (label || hangNew) System.Array.Copy(clapHangRest, clapHangT, n);
             if (label)
             {
                 // what drives them is the chest they hang from, not their own swing (bone
@@ -1018,7 +1076,7 @@ namespace SoftBodySuite.Wobble
                 float pt0 = float.MinValue, pb0 = float.MaxValue, pt1 = float.MinValue, pb1 = float.MaxValue;
                 for (int i = 0; i < n; i++)
                 {
-                    float h = Vector3.Dot(baked[idx[i]], up);
+                    float h = clapH[i];
                     if (clapU[i] >= 0f) { if (h > pt0) pt0 = h; if (h < pb0) pb0 = h; }
                     else { if (h > pt1) pt1 = h; if (h < pb1) pb1 = h; }
                 }
@@ -1027,13 +1085,104 @@ namespace SoftBodySuite.Wobble
                 {
                     bool p0 = clapU[i] >= 0f;
                     float top = p0 ? pt0 : pt1, bot = p0 ? pb0 : pb1;
-                    if (Mathf.Clamp01((top - Vector3.Dot(baked[idx[i]], up)) / Mathf.Max(0.01f, top - bot)) < 0.25f) anc.Add(i);
+                    if (Mathf.Clamp01((top - clapH[i]) / Mathf.Max(0.01f, top - bot)) < 0.25f) anc.Add(i);
                 }
                 clapAnchor = anc.Count >= 8 ? anc.ToArray() : null;
+                clapAnchorVi = null;
+                if (clapAnchor != null)
+                {
+                    clapAnchorVi = new int[clapAnchor.Length];
+                    for (int k = 0; k < clapAnchor.Length; k++) clapAnchorVi[k] = idx[clapAnchor[k]];
+                }
             }
             clapLat = lat; clapFwd = fwd; clapMid = c; clapHalf = Mathf.Max(0.005f, 0.5f * (half0 + half1));
+            clapGeoVer++;
+            if (chk) ClapGeometryCompare();
             if (cfg.clapWave > 0.001f && !cwFail && (cwDist == null || cwDist.Length != n)) ClapWaveDist(baked);
         }
+
+        // ---- the geometry refresh as it was before it was written out per component, kept
+        // for the self-check: it runs on the same input into spare arrays and the two are compared
+        float[] rfU, rfInner, rfStrip; byte[] rfSide; Vector3 rfLat; float rfHalf; int rfFlip;
+
+        void ClapGeometryRef(Vector3[] baked, Vector3[] normals, Vector3 up)
+        {
+            if (rfU == null || rfU.Length != n) { rfU = new float[n]; rfInner = new float[n]; rfSide = new byte[n]; rfStrip = new float[n]; }
+            Vector3 c = Vector3.zero, nf = Vector3.zero; float ws = 0f;
+            for (int i = 0; i < n; i++)
+            {
+                float wi = Mathf.Max(0.05f, w[i]);
+                c += baked[idx[i]] * wi; nf += normals[idx[i]] * wi; ws += wi;
+            }
+            c /= Mathf.Max(1e-6f, ws);
+            nf -= up * Vector3.Dot(nf, up);
+            Vector3 fwd = nf.sqrMagnitude > 1e-10f ? nf.normalized : Vector3.Cross(up, Vector3.right).normalized;
+            Vector3 side0 = Vector3.Cross(up, fwd).normalized;
+            float sxx = 0f, sxz = 0f, szz = 0f;
+            for (int i = 0; i < n; i++)
+            {
+                Vector3 d = baked[idx[i]] - c;
+                float a = Vector3.Dot(d, side0), b = Vector3.Dot(d, fwd);
+                sxx += a * a; sxz += a * b; szz += b * b;
+            }
+            float ang = Mathf.Clamp(0.5f * Mathf.Atan2(2f * sxz, sxx - szz), -0.61f, 0.61f);
+            Vector3 lat = (side0 * Mathf.Cos(ang) + fwd * Mathf.Sin(ang)).normalized;
+            bool fresh = clapLat.sqrMagnitude <= 0.5f;
+            if (!fresh && Vector3.Dot(lat, clapLat) < 0f) lat = -lat;
+            fwd = (fwd - lat * Vector3.Dot(fwd, lat)).normalized;
+            for (int i = 0; i < n; i++) rfU[i] = Vector3.Dot(baked[idx[i]] - c, lat);
+            int flip = clapFlip;
+            if (fresh)
+            {
+                float m0 = 0f;
+                for (int i = 0; i < n; i++) m0 += clapLobe[i] == 0 ? rfU[i] : -rfU[i];
+                flip = m0 < 0f ? 1 : 0;
+            }
+            rfFlip = flip;
+            float top0 = float.MinValue, bot0 = float.MaxValue, top1 = float.MinValue, bot1 = float.MaxValue;
+            float abs0 = 0f, abs1 = 0f; int n0 = 0, n1 = 0;
+            for (int i = 0; i < n; i++)
+            {
+                float u = rfU[i], h = Vector3.Dot(baked[idx[i]], up);
+                if ((clapLobe[i] ^ flip) == 0) { rfSide[i] = 0; abs0 += Mathf.Abs(u); n0++; if (h > top0) top0 = h; if (h < bot0) bot0 = h; }
+                else { rfSide[i] = 1; abs1 += Mathf.Abs(u); n1++; if (h > top1) top1 = h; if (h < bot1) bot1 = h; }
+            }
+            float half0 = n0 > 0 ? abs0 / n0 : 0.05f, half1 = n1 > 0 ? abs1 / n1 : 0.05f;
+            for (int i = 0; i < n; i++)
+            {
+                bool s0 = rfSide[i] == 0;
+                float half = Mathf.Max(0.005f, s0 ? half0 : half1);
+                rfInner[i] = Mathf.Clamp01(1f - Mathf.Abs(rfU[i]) / half);
+                float sj = clapSeam[i];
+                rfStrip[i] = sj < 0f ? Mathf.Abs(rfU[i]) : sj;
+            }
+            rfLat = lat; rfHalf = Mathf.Max(0.005f, 0.5f * (half0 + half1));
+        }
+
+        void ClapGeometryCompare()
+        {
+            int diff = 0; float big = 0f;
+            for (int i = 0; i < n; i++)
+            {
+                bool bad = false;
+                if (!P2Same(rfU[i], clapU[i])) { bad = true; P2Big(rfU[i] - clapU[i], ref big); }
+                if (rfSide[i] != clapSide[i]) { bad = true; big = float.PositiveInfinity; }
+                if (!P2Same(rfInner[i], clapInner[i])) { bad = true; P2Big(rfInner[i] - clapInner[i], ref big); }
+                if (!P2Same(rfStrip[i], clapStrip[i])) { bad = true; P2Big(rfStrip[i] - clapStrip[i], ref big); }
+                if (bad) diff++;
+            }
+            if (!P2Same(rfLat, clapLat)) { diff++; P2Big(rfLat, clapLat, ref big); }
+            if (!P2Same(rfHalf, clapHalf)) { diff++; P2Big(rfHalf - clapHalf, ref big); }
+            if (rfFlip != clapFlip) { diff++; big = float.PositiveInfinity; }
+            ClapCheckOut(P2Line("clap geometry", diff, n + 3, big));
+        }
+
+        static void ClapCheckOut(string m)
+        {
+            if (clapCheckSink != null) clapCheckSink(m);
+            else SoftBodySuite.Field.FieldDiag.Check(m);
+        }
+        static bool ClapChecksOn { get { return clapCheckSink != null || SoftBodySuite.Field.FieldDiag.verbose; } }
 
         // Which lobe each node belongs to, found along the mesh instead of by the side of the
         // split plane. Where the lobes press into each other (a closed cleavage, or inner faces
@@ -1046,6 +1195,7 @@ namespace SoftBodySuite.Wobble
         // need no strip; nodes neither walk reaches keep the plane side and the plane distance.
         void ClapLobes(Vector3[] baked)
         {
+            clapLobeRuns++;
             clapLobe = new byte[n]; clapSeam = new float[n];
             float s0 = 0f, s1 = 0f; int c0 = 0, c1 = 0;
             for (int i = 0; i < n; i++)
@@ -1142,6 +1292,7 @@ namespace SoftBodySuite.Wobble
         // one piece or in two. Run once, in the pose the wave is first wanted in.
         void ClapWaveDist(Vector3[] baked)
         {
+            cwDistRuns++;
             long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
             try
             {
@@ -1261,6 +1412,7 @@ namespace SoftBodySuite.Wobble
                     cw[i] = di * inv;
                 }
                 cwDist = cw; cwSize = size; cwEdge = edge * inv; cwHalf0 = clapHalf;
+                ClapWaveOrder();
                 double ms = (System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
                 Say("[Wobble] clap flesh wave '" + cfg.name + "': inner edge " + seeds[0] + "/" + seeds[1] + " nodes (" + join
                     + " where the halves join), size " + (size * 1000f).ToString("0.0") + " mm, edge " + (edge * 1000f).ToString("0.00")
@@ -1373,6 +1525,247 @@ namespace SoftBodySuite.Wobble
             return cwSize * Mathf.Clamp(clapHalf / cwHalf0, 0.25f, 4f);
         }
 
+        // ---- per-node numbers for the output pass
+
+        float[] rpx, rpy, rpz;
+
+        // The ripple waves (the clap's knock ripple and the liquid mode share them): what they
+        // add along each node's normal, summed over the live waves, in a pass of its own.
+        //
+        // Every wave is sin(2 pi (r / lambda - 8 t)) exp(-6 r) for a node r from its centre. The
+        // library sin and exp were nearly all of the cost, and only r differs from node to
+        // node: sin(a - b) = sin a cos b - cos a sin b with a = 2 pi r / lambda, so
+        // S(r) = sin(a) exp(-6 r) and C(r) = cos(a) exp(-6 r) are tabulated once for the current
+        // lambda (about 500 steps to a wavelength, linear between, good to a few 1e-5 of the
+        // wave's height) and each wave only turns them by its own cos b and sin b.
+        void RipplePass(Vector3[] baked, Vector3[] normals, float liqLambda, int nw)
+        {
+            if (rpx == null || rpx.Length != n) { rpx = new float[n]; rpy = new float[n]; rpz = new float[n]; }
+            if (rpAE == null || rpAE.Length < nw) { rpAE = new float[Mathf.Max(8, nw)]; rpCb = new float[rpAE.Length]; rpSb = new float[rpAE.Length]; }
+            for (int k = 0; k < nw; k++)
+            {
+                rpAE[k] = wvAmp[k] * wvEnv[k];
+                double b = 2.0 * System.Math.PI * (double)(wvT[k] * 8f);
+                rpCb[k] = (float)System.Math.Cos(b); rpSb[k] = (float)System.Math.Sin(b);
+            }
+            RippleProfile(liqLambda);
+            rpBaked = baked; rpNormals = normals; rpLam = liqLambda; rpNw = nw;
+            if (rpBody == null) rpBody = new System.Action<int, int>(RippleRange);
+            // every node writes only its own slot, so wide or not the numbers are the same
+            SoftBodySuite.Field.ParallelLoop.For(n, 2048, rpBody);
+            rpBaked = null; rpNormals = null;
+        }
+
+        Vector3[] rpBaked, rpNormals; float rpLam; int rpNw; float[] rpAE, rpCb, rpSb;
+        System.Action<int, int> rpBody;
+        float[] rpProf; float rpProfLam = -1f, rpInvDr; int rpProfN;
+        const float RipReach = 1.2f;            // metres from a wave's centre the table covers
+
+        // S(r), C(r) side by side, built by stepping the angle and the decay (in double, so
+        // thirty thousand steps drift by under 1e-11)
+        void RippleProfile(float lambda)
+        {
+            if (rpProf != null && rpProfLam == lambda) return;
+            // a wavelength that is not a sane number gets no table: every node then uses the formula
+            if (!(lambda >= 1e-3f && lambda <= 10f)) { rpProfN = 0; rpProfLam = lambda; return; }
+            double dr = System.Math.Max(lambda / 512.0, RipReach / 16384.0);
+            int cnt = (int)(RipReach / dr) + 2;
+            if (rpProf == null || rpProf.Length < 2 * (cnt + 1)) rpProf = new float[2 * (cnt + 1)];
+            double ds = System.Math.Sin(2.0 * System.Math.PI * dr / lambda), dc = System.Math.Cos(2.0 * System.Math.PI * dr / lambda), de = System.Math.Exp(-6.0 * dr);
+            double sn = 0.0, cs = 1.0, ex = 1.0;
+            for (int i = 0; i <= cnt; i++)
+            {
+                rpProf[2 * i] = (float)(sn * ex); rpProf[2 * i + 1] = (float)(cs * ex);
+                double s2 = sn * dc + cs * ds, c2 = cs * dc - sn * ds;
+                sn = s2; cs = c2; ex *= de;
+            }
+            rpProfN = cnt; rpInvDr = (float)(1.0 / dr); rpProfLam = lambda;
+        }
+
+        void RippleRange(int lo, int hi)
+        {
+            Vector3[] baked = rpBaked, normals = rpNormals;
+            float liqLambda = rpLam; int nw = rpNw;
+            float[] pX = wvPx, pY = wvPy, pZ = wvPz, tT = wvT, aE = rpAE, cB = rpCb, sB = rpSb;
+            float[] pf = rpProf; float idr = rpInvDr; int pn = rpProfN;
+            bool exact = clapExactMath;
+            for (int i = lo; i < hi; i++)
+            {
+                int vi = idx[i];
+                if (vi >= baked.Length) continue;
+                Vector3 target = baked[vi];
+                float tx = target.x, ty = target.y, tz = target.z;
+                float wi = w[i];
+                float sum = 0f;
+                for (int kk = 0; kk < nw; kk++)
+                {
+                    float dx = tx - pX[kk], dy = ty - pY[kk], dz = tz - pZ[kk];
+                    float r = (float)System.Math.Sqrt(dx * dx + dy * dy + dz * dz);
+                    float u = r * idr;
+                    if (u < pn && !exact)
+                    {
+                        int q = (int)u, j = 2 * q;
+                        float f = u - q;
+                        float sv = pf[j] + (pf[j + 2] - pf[j]) * f, cv = pf[j + 1] + (pf[j + 3] - pf[j + 1]) * f;
+                        sum = sum + (sv * cB[kk] - cv * sB[kk]) * aE[kk];
+                    }
+                    else
+                    {
+                        // beyond the table (or not a number): the formula itself
+                        float phase = (r / liqLambda) - tT[kk] * 8f;
+                        sum = sum + Mathf.Sin(phase * Mathf.PI * 2f) * Mathf.Exp(-r * 6f) * aE[kk];
+                    }
+                }
+                sum = sum * wi;
+                Vector3 nrm = normals[vi];
+                rpx[i] = nrm.x * sum; rpy[i] = nrm.y * sum; rpz[i] = nrm.z * sum;
+            }
+        }
+
+        static readonly float[] RipExp = MakeRipExp();
+        static float[] MakeRipExp() { float[] t = new float[2306]; for (int k = 0; k < t.Length; k++) t[k] = (float)System.Math.Exp(-k / 256.0); return t; }
+
+        // how much of its lobe's motion each node takes (middle strip x hang x paint). Worked
+        // out again only when the geometry refresh or one of the two sliders behind it changed
+        void ClapKcEnsure(float midW, float hang)
+        {
+            if (clapKc != null && clapKc.Length == n && clapKcVer == clapGeoVer && clapKcMid == midW && clapKcHang == hang) return;
+            if (clapKc == null || clapKc.Length != n) clapKc = new float[n];
+            for (int i = 0; i < n; i++)
+            {
+                float mu = Mathf.Clamp01(clapStrip[i] / midW);
+                clapKc[i] = mu * mu * (3f - 2f * mu) * Mathf.Lerp(1f, clapHangT[i], hang) * w[i];
+            }
+            clapKcVer = clapGeoVer; clapKcMid = midW; clapKcHang = hang;
+        }
+
+        // the nodes in order of their distance along the skin, so a wave front is a stretch of them
+        void ClapWaveOrder()
+        {
+            cwOrder = new int[n]; cwSorted = (float[])cwDist.Clone();
+            for (int i = 0; i < n; i++) cwOrder[i] = i;
+            System.Array.Sort(cwSorted, cwOrder);
+            cwAcc = new float[n]; cwK = new float[n]; cwFadeW = new float[n]; cwStamp = new int[n]; cwTouched = new int[n];
+            cwTouchedN = 0; cwStampNow = 0; cwFadeKey = -1f;
+        }
+
+        // leaves cwK all zero again (the nodes the last sparse frame touched, or all of it after
+        // a dense one)
+        void ClapWaveClear()
+        {
+            if (cwK == null) return;
+            if (cwDense) { System.Array.Clear(cwK, 0, n); cwDense = false; }
+            else for (int t = 0; t < cwTouchedN; t++) cwK[cwTouched[t]] = 0f;
+            cwTouchedN = 0;
+        }
+
+        // first slot of a sorted array holding x or more
+        static int CwLower(float[] a, float x)
+        {
+            int lo = 0, hi = a.Length;
+            while (lo < hi) { int mid = (lo + hi) >> 1; if (a[mid] < x) lo = mid + 1; else hi = mid; }
+            return lo;
+        }
+
+        // This frame's flesh wave: cwK[i] becomes what the output adds along node i's normal.
+        // A front covers a stretch of the distance order. When the fronts together cover a third
+        // of the nodes or fewer, only those are visited (and only they cleared next frame); past
+        // that it is cheaper to run every node in order, split over the cores like the ripple.
+        // Either way each node adds its waves in the same order and with the same tests the
+        // original per-node loop used.
+        void ClapWaveBand(int ncw, float reach, float tap, float inv, float fade)
+        {
+            if (cwFadeKey != fade)
+            {
+                for (int i = 0; i < n; i++) cwFadeW[i] = Mathf.Exp(-cwDist[i] * fade);
+                cwFadeKey = fade;
+            }
+            float hw = 3f / inv, pad = hw * 0.01f + 1e-4f;
+            int cover = 0;
+            for (int ev = 0; ev < ncw; ev++)
+            {
+                cwJ0[ev] = CwLower(cwSorted, cwFront[ev] - hw - pad); cwJ1[ev] = CwLower(cwSorted, cwFront[ev] + hw + pad);
+                cover += cwJ1[ev] - cwJ0[ev];
+            }
+            if (cover > n / 3)
+            {
+                cwBN = ncw; cwBReach = reach; cwBTap = tap; cwBInv = inv;
+                if (cwDenseBody == null) cwDenseBody = new System.Action<int, int>(ClapWaveDense);
+                SoftBodySuite.Field.ParallelLoop.For(n, 2048, cwDenseBody);
+                cwDense = true; cwTouchedN = 0;
+                return;
+            }
+            ClapWaveClear();
+            cwStampNow++;
+            float[] eT = RipExp;
+            for (int ev = 0; ev < ncw; ev++)
+            {
+                float front = cwFront[ev], scl = cwScl[ev];
+                for (int j = cwJ0[ev]; j < cwJ1[ev]; j++)
+                {
+                    float cwd = cwSorted[j];
+                    if (!(cwd < reach)) break;
+                    float cwu = (front - cwd) * inv;
+                    if (cwu > 3f || cwu < -3f) continue;
+                    int i = cwOrder[j];
+                    float cwu2 = cwu * cwu;
+                    // exp(-cwu2) from the table (cwu2 is never over 9 here)
+                    float cwr;
+                    if (cwu2 <= 9f && !clapExactMath) { float es = cwu2 * 256f; int eq = (int)es; cwr = (2f * cwu2 - 1f) * (eT[eq] + (eT[eq + 1] - eT[eq]) * (es - eq)); }
+                    else cwr = (2f * cwu2 - 1f) * Mathf.Exp(-cwu2);
+                    if (cwStamp[i] != cwStampNow) { cwStamp[i] = cwStampNow; cwAcc[i] = 0f; cwTouched[cwTouchedN++] = i; }
+                    cwAcc[i] = cwAcc[i] + cwr * scl;
+                }
+            }
+            for (int t = 0; t < cwTouchedN; t++)
+            {
+                int i = cwTouched[t];
+                float cwt = (reach - cwDist[i]) * tap;
+                cwt = cwt < 0f ? 0f : (cwt > 1f ? 1f : cwt);
+                float cwf = cwFadeW[i] * (cwt * cwt * (3f - 2f * cwt));
+                cwK[i] = cwAcc[i] * cwf * clapKc[i];
+            }
+        }
+
+        int[] cwJ0 = new int[CwMax], cwJ1 = new int[CwMax];
+        int cwBN; float cwBReach, cwBTap, cwBInv;
+        bool cwDense;
+        System.Action<int, int> cwDenseBody;
+
+        // every node in order: the same sums and tests as the original loop, with the table exp
+        void ClapWaveDense(int lo, int hi)
+        {
+            float[] eT = RipExp;
+            int ncw = cwBN; float reach = cwBReach, tap = cwBTap, inv = cwBInv;
+            bool exact = clapExactMath;
+            for (int i = lo; i < hi; i++)
+            {
+                float kc = clapKc[i], cwd = cwDist[i], res = 0f;
+                if (kc != 0f && cwd < reach)
+                {
+                    float cws = 0f; bool hit = false;
+                    for (int ev = 0; ev < ncw; ev++)
+                    {
+                        float cwu = (cwFront[ev] - cwd) * inv;
+                        if (cwu > 3f || cwu < -3f) continue;
+                        float cwu2 = cwu * cwu, cwr;
+                        if (cwu2 <= 9f && !exact) { float es = cwu2 * 256f; int eq = (int)es; cwr = (2f * cwu2 - 1f) * (eT[eq] + (eT[eq + 1] - eT[eq]) * (es - eq)); }
+                        else cwr = (2f * cwu2 - 1f) * Mathf.Exp(-cwu2);
+                        cws = cws + cwr * cwScl[ev];
+                        hit = true;
+                    }
+                    if (hit)
+                    {
+                        float cwt = (reach - cwd) * tap;
+                        cwt = cwt < 0f ? 0f : (cwt > 1f ? 1f : cwt);
+                        float cwf = cwFadeW[i] * (cwt * cwt * (3f - 2f * cwt));
+                        res = cws * cwf * kc;
+                    }
+                }
+                cwK[i] = res;
+            }
+        }
+
         // ---- the flesh wave, shared with SoftDent's shader (ClapWaveFeed). Main thread, worker idle.
 
         public bool ClapWaveShareable
@@ -1394,10 +1787,10 @@ namespace SoftBodySuite.Wobble
         {
             float hang = Mathf.Clamp01(cfg.clapHang);
             float midW = Mathf.Max(1e-4f, Mathf.Clamp01(cfg.clapMid) * clapHalf);
+            ClapKcEnsure(midW, hang);
             for (int i = 0; i < n; i++)
             {
-                float mu = Mathf.Clamp01(clapStrip[i] / midW);
-                float kc = mu * mu * (3f - 2f * mu) * Mathf.Lerp(1f, clapHangT[i], hang) * w[i];
+                float kc = clapKc[i];
                 float sgn = clapSide[i] == 0 ? 1f : -1f;
                 int[] mem = members[i];
                 for (int k = 0; k < mem.Length; k++)
@@ -1494,6 +1887,8 @@ namespace SoftBodySuite.Wobble
             bool cwWant = cfg.clapWave > 0.001f;
             if (cwWant && !cwWantPrev) cwFail = false;
             cwWantPrev = cwWant;
+            // a few early refreshes are checked against the original (every 600th step, the first 8)
+            if (ClapChecksOn && clapGeoChecks < 8 && (++clapChkTick % 600) == 41) { clapGeoChecks++; clapGeoChkDue = true; }
             if (clapU == null || clapU.Length != n || simT - clapFT > 0.25f) { clapFT = simT; ClapGeometry(baked, normals, up); }
             if (cwLive > 0) ClapWaveAge(dt);
             if (clapWaveKick != cwKickSeen)
@@ -1511,8 +1906,11 @@ namespace SoftBodySuite.Wobble
             Vector3 cen = lastCentroid;
             if (clapAnchor != null)
             {
-                cen = Vector3.zero;
-                for (int k = 0; k < clapAnchor.Length; k++) cen += baked[idx[clapAnchor[k]]];
+                // summed per component, in the same order the Vector3 sum took
+                float cax = 0f, cay = 0f, caz = 0f;
+                int[] av = clapAnchorVi;
+                for (int k = 0; k < av.Length; k++) { Vector3 p = baked[av[k]]; cax = cax + p.x; cay = cay + p.y; caz = caz + p.z; }
+                cen = new Vector3(cax, cay, caz);
                 cen /= clapAnchor.Length;
             }
             float sm = Mathf.Max(0f, cfg.clapSmooth);
@@ -1697,6 +2095,15 @@ namespace SoftBodySuite.Wobble
                         clapCirc[s] += (aim - clapCirc[s]) * cEase;
                     }
             }
+            // whatever has decayed to nothing becomes an exact zero: left to decay on, the numbers
+            // turn denormal and every multiply the output pass does with them takes ~100 cycles
+            for (int s = 0; s < 2; s++)
+            {
+                clapQ[s] = ClapZero(clapQ[s]); clapV[s] = ClapZero(clapV[s]);
+                clapCirc[s] = ClapZero(clapCirc[s]); clapDebt[s] = ClapZero(clapDebt[s]);
+                clapUMean[s] = ClapZero(clapUMean[s]); clapUVar[s] = ClapZero(clapUVar[s]); clapVVar[s] = ClapZero(clapVVar[s]);
+            }
+            clapPrevVel = ClapZero(clapPrevVel);
             clapPen = Mathf.Max(0f, -gap - (Vector3.Dot(clapQ[0], clapLat) - Vector3.Dot(clapQ[1], clapLat)));
             if (circOn) ClapShowCircle(gap, top, dt);
             else
@@ -1713,6 +2120,10 @@ namespace SoftBodySuite.Wobble
                     + (circOn ? " shown " + (Vector3.Dot(clapShow[0], clapLat) * 100f).ToString("0.0") + "/" + (-Vector3.Dot(clapShow[1], clapLat) * 100f).ToString("0.0") : "")
                     + (cfg.clapWave > 0.001f ? " wave " + cwLive + " e " + cwLastE.ToString("0.00") + " closing " + cwLastC.ToString("0.00") : ""));
         }
+
+        static bool ClapTiny(float x) { return x < 1e-9f && x > -1e-9f; }
+        static float ClapZero(float x) { return x > -1e-20f && x < 1e-20f ? 0f : x; }
+        static Vector3 ClapZero(Vector3 v) { return new Vector3(ClapZero(v.x), ClapZero(v.y), ClapZero(v.z)); }
 
         // Where the lobes are drawn with the circle on. The outward half of the loop is free up
         // to the reach. The inward half presses them into each other instead of through: the
@@ -2100,6 +2511,19 @@ namespace SoftBodySuite.Wobble
             }
             // kept for the shader copy of the wave (copies only, nothing above changes)
             cwOutN = cwOn ? ncw : 0; cwOutReach = cwReach; cwOutFade = cwFade; cwOutTap = cwTap; cwOutInv = cwInv;
+            // per-node numbers for the clap block below: the strip weights, and the wave worked
+            // out over the stretch of nodes its fronts are on (what the last frame left is cleared)
+            if (!cwOn && (cwTouchedN > 0 || cwDense)) ClapWaveClear();
+            if (clapOn) ClapKcEnsure(clapMidW, clapHang);
+            if (cwOn) ClapWaveBand(ncw, cwReach, cwTap, cwInv, cwFade);
+            // lobes that have settled to under a nanometre add nothing worth the pass over the nodes
+            // (a touch, or a wave, still does)
+            float csx0 = clapShow[0].x, csy0 = clapShow[0].y, csz0 = clapShow[0].z, csx1 = clapShow[1].x, csy1 = clapShow[1].y, csz1 = clapShow[1].z;
+            bool clapShowOn = clapOn && (clapPen > 0f || !(ClapTiny(csx0) && ClapTiny(csy0) && ClapTiny(csz0) && ClapTiny(csx1) && ClapTiny(csy1) && ClapTiny(csz1)));
+            // self-check of the clap numbers against the original formulas, on a few frames
+            // with a ripple or a wave running (every 600th such frame, the first 8)
+            bool cchk = false;
+            if (clapOn && ClapChecksOn && clapOutChecks < 8 && (waves.Count > 0 || cwOn) && (++clapOutTick % 600) == 211) { clapOutChecks++; cchk = true; }
 
             // per-wave numbers that do not depend on the vertex
             int nw = waves.Count;
@@ -2113,6 +2537,7 @@ namespace SoftBodySuite.Wobble
                 wvEnv[k] = Mathf.Exp(-wv.t * 2.2f * SoftBodySuite.JiggleGlobal.decayMul);
                 wvAmp[k] = wv.amp;
             }
+            if (nw > 0) RipplePass(baked, normals, liqLambda, nw);
             OutCtx ctx = new OutCtx();
             ctx.amp = amp; ctx.liqLambda = liqLambda; ctx.pulseS = pulseS; ctx.stretchDir = stretchDir; ctx.stretchAmt = stretchAmt;
             ctx.turbF = turbF; ctx.clapOn = clapOn; ctx.clapHang = clapHang; ctx.clapBulge = clapBulge; ctx.clapMidW = clapMidW;
@@ -2120,6 +2545,10 @@ namespace SoftBodySuite.Wobble
             ctx.cwOn = cwOn; ctx.ncw = ncw; ctx.cwReach = cwReach; ctx.cwFade = cwFade; ctx.cwTap = cwTap; ctx.cwInv = cwInv;
             if (check && (chkOut == null || chkOut.Length != n)) chkOut = new Vector3[n];
             int outDiff = 0; float outDiffMax = 0f, outDiffAt = 0f;
+            // the ripple and the wave use a table exp and sin (a few float roundings off), so a
+            // frame running either allows that much against the exact original
+            int cBad = 0; float cBig = 0f;
+            float ctol = (nw > 0 || cwOn) ? 1e-6f : 0f;
 
             // Every value the Vector3 version stores (an operator's result, a call's argument
             // or return) is stored here too, in the same order: Mono rounds to float exactly at
@@ -2164,53 +2593,37 @@ namespace SoftBodySuite.Wobble
                 }
                 if (clapOn)
                 {
-                    int sd = clapSide[i];
-                    float mu = Mathf.Clamp01(clapStrip[i] / clapMidW);
-                    float kc = mu * mu * (3f - 2f * mu) * Mathf.Lerp(1f, clapHangT[i], clapHang) * w[i];
-                    Vector3 q = clapShow[sd];
-                    mx = q.x * kc; my = q.y * kc; mz = q.z * kc; ox = ox + mx; oy = oy + my; oz = oz + mz;
-                    if (clapPen > 0f)
+                    float kc = clapKc[i];
+                    if (kc != 0f && clapShowOn)
                     {
-                        float inner = clapInner[i];
-                        float wx = sd == 0 ? clapLat.x : -clapLat.x, wy = sd == 0 ? clapLat.y : -clapLat.y, wz = sd == 0 ? clapLat.z : -clapLat.z;
-                        float tl = nx * wx + ny * wy + nz * wz;
-                        float bx = nx, by = ny, bz = nz;
-                        if (tl < 0f)
+                        int sd = clapSide[i];
+                        float qx = sd == 0 ? csx0 : csx1, qy = sd == 0 ? csy0 : csy1, qz = sd == 0 ? csz0 : csz1;
+                        mx = qx * kc; my = qy * kc; mz = qz * kc; ox = ox + mx; oy = oy + my; oz = oz + mz;
+                        if (clapPen > 0f)
                         {
-                            float sx = wx * tl, sy = wy * tl, sz = wz * tl;
-                            bx = nx - sx; by = ny - sy; bz = nz - sz;
+                            float inner = clapInner[i];
+                            float wx = sd == 0 ? clapLat.x : -clapLat.x, wy = sd == 0 ? clapLat.y : -clapLat.y, wz = sd == 0 ? clapLat.z : -clapLat.z;
+                            float tl = nx * wx + ny * wy + nz * wz;
+                            float bx = nx, by = ny, bz = nz;
+                            if (tl < 0f)
+                            {
+                                float sx = wx * tl, sy = wy * tl, sz = wz * tl;
+                                bx = nx - sx; by = ny - sy; bz = nz - sz;
+                            }
+                            float ka = clapPen * 0.5f * inner * inner * kc;
+                            float ax2 = wx * ka, ay2 = wy * ka, az2 = wz * ka;
+                            float kb = clapPen * clapBulge * inner * (1f - inner) * kc;
+                            float bx2 = bx * kb, by2 = by * kb, bz2 = bz * kb;
+                            mx = ax2 + bx2; my = ay2 + by2; mz = az2 + bz2;
+                            ox = ox + mx; oy = oy + my; oz = oz + mz;
                         }
-                        float ka = clapPen * 0.5f * inner * inner * kc;
-                        float ax2 = wx * ka, ay2 = wy * ka, az2 = wz * ka;
-                        float kb = clapPen * clapBulge * inner * (1f - inner) * kc;
-                        float bx2 = bx * kb, by2 = by * kb, bz2 = bz * kb;
-                        mx = ax2 + bx2; my = ay2 + by2; mz = az2 + bz2;
-                        ox = ox + mx; oy = oy + my; oz = oz + mz;
                     }
                     if (cwOn)
                     {
-                        // flesh wave: a dip with a smaller rise either side, rolling out along the skin
-                        float cwd = cwDist[i];
-                        if (cwd < cwReach)
-                        {
-                            float cws = 0f; bool cwHit = false;
-                            for (int ev = 0; ev < ncw; ev++)
-                            {
-                                float cwu = (cwFront[ev] - cwd) * cwInv;
-                                if (cwu > 3f || cwu < -3f) continue;
-                                float cwu2 = cwu * cwu;
-                                float cwr = (2f * cwu2 - 1f) * Mathf.Exp(-cwu2);
-                                cws = cws + cwr * cwScl[ev];
-                                cwHit = true;
-                            }
-                            if (cwHit)
-                            {
-                                float cwt = Mathf.Clamp01((cwReach - cwd) * cwTap);
-                                float cwf = Mathf.Exp(-cwd * cwFade) * (cwt * cwt * (3f - 2f * cwt));
-                                k = cws * cwf * kc;
-                                mx = nx * k; my = ny * k; mz = nz * k; ox = ox + mx; oy = oy + my; oz = oz + mz;
-                            }
-                        }
+                        // flesh wave: a dip with a smaller rise either side, rolling out along the
+                        // skin (worked out per node by ClapWaveBand, zero outside the fronts)
+                        k = cwK[i];
+                        if (k != 0f) { mx = nx * k; my = ny * k; mz = nz * k; ox = ox + mx; oy = oy + my; oz = oz + mz; }
                     }
                 }
                 if (doPulse)
@@ -2228,25 +2641,25 @@ namespace SoftBodySuite.Wobble
                     k = t1 * cfg.turbulence * 0.02f * w[i];
                     mx = nx * k; my = ny * k; mz = nz * k; ox = ox + mx; oy = oy + my; oz = oz + mz;
                 }
-                for (int kk = 0; kk < nw; kk++)
-                {
-                    float dx = tx - wvPx[kk], dy = ty - wvPy[kk], dz = tz - wvPz[kk];
-                    float r = (float)System.Math.Sqrt(dx * dx + dy * dy + dz * dz);
-                    float phase = (r / liqLambda) - wvT[kk] * 8f;
-                    float env = wvEnv[kk] * Mathf.Exp(-r * 6f);
-                    k = Mathf.Sin(phase * Mathf.PI * 2f) * wvAmp[kk] * env * w[i];
-                    mx = nx * k; my = ny * k; mz = nz * k; ox = ox + mx; oy = oy + my; oz = oz + mz;
-                }
+                if (nw > 0) { ox = ox + rpx[i]; oy = oy + rpy[i]; oz = oz + rpz[i]; }
 
                 Vector3 outOff = new Vector3(ox, oy, oz);
-                if (check)
+                if (check || cchk)
                 {
                     Vector3 rf = OutOffRef(i, baked, normals, ctx);
                     if (rf.x != ox || rf.y != oy || rf.z != oz)
                     {
-                        outDiff++;
                         float dm = Mathf.Max(Mathf.Abs(rf.x - ox), Mathf.Max(Mathf.Abs(rf.y - oy), Mathf.Abs(rf.z - oz)));
-                        if (dm > outDiffMax) { outDiffMax = dm; outDiffAt = rf.magnitude; }
+                        if (check && !(dm <= ctol))
+                        {
+                            outDiff++;
+                            if (dm > outDiffMax) { outDiffMax = dm; outDiffAt = rf.magnitude; }
+                        }
+                        if (cchk)
+                        {
+                            if (!(dm <= 1e-6f)) cBad++;
+                            if (!(dm <= cBig)) cBig = dm;
+                        }
                     }
                 }
                 float om = outOff.sqrMagnitude;
@@ -2263,6 +2676,7 @@ namespace SoftBodySuite.Wobble
                     + outDiff + " differ from the Vector3 original (largest " + (outDiffMax * 1e9f).ToString("0.###") + " nm on a "
                     + (outDiffAt * 1000f).ToString("0.###") + " mm offset)  [checks " + wobChecks + "]");
             }
+            if (cchk) ClapCheckOut(P2Line("clap output", cBad, n, cBig));
             if (blewUp)
             {
                 Debug.LogWarning("[Wobble] region '" + cfg.name + "' destabilised (NaN/huge offset): state reset");

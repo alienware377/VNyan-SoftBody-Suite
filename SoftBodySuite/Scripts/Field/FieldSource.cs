@@ -59,6 +59,10 @@ namespace SoftBodySuite.Field
         public Vector3 dragVec;
         public float relSpeed;     // max relative collider/flesh speed while overlapping
         public bool overlapping;   // any collider overlapping the paint this frame
+        // False when no collider can reach any node of this region this frame: every inside test
+        // against ctx.col is then false and nothing can be pressed. (ctx.col.Any stays true on
+        // purpose, it decides whether the contact sources run at all; see FieldProxy.ApplyCapsules.)
+        public bool capsNear;
 
         // set by ContactSource.Prepare, read by MotionExciter (Order 500 > 100)
         public bool contactActive;

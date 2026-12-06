@@ -80,7 +80,59 @@ namespace SoftBodySuite.Field
             if (pressure <= 0f) return;
             float[] mask = ctx.mask;
             Vector3[] nrm = ctx.nrm;
+            Vector3[] dc = f.dispContact;
+            float[] hl = f.halo;
+            float press = pressure;
 
+            bool chk = checksDone < 8 && (workFrames++ % 600) == 0;
+            if (chk)
+            {
+                if (chkSnap == null || chkSnap.Length != n) chkSnap = new Vector3[n];
+                System.Array.Copy(dc, chkSnap, n);
+            }
+
+            // Most nodes are far from the dent (halo exactly 0): there the swell is
+            // pressure * 0.25 * mask, the same numbers the general line gives, with the
+            // min/min/mul chain left out. The vector is added per component (the Vector3
+            // operators are calls on Mono).
+            float calm = press * 0.25f;
+            for (int i = 0; i < n; i++)
+            {
+                float mi = mask != null ? mask[i] : 1f;
+                if (mi <= 0f) continue;
+                float halo = hl[i];
+                float amt;
+                if (halo == 0f) amt = calm * mi;
+                else
+                {
+                    float contactZone = halo * 6f;
+                    if (contactZone > 1f) contactZone = 1f;
+                    float away = 1f - contactZone;
+                    if (away <= 0f) continue;                   // under the collider: no swell
+                    float near = halo * 2.5f;
+                    if (near > 1f) near = 1f;
+                    float ringW = 0.25f + 0.75f * near;         // a little extra just outside the dent
+                    amt = press * away * ringW * mi;
+                }
+                dc[i].x += nrm[i].x * amt;
+                dc[i].y += nrm[i].y * amt;
+                dc[i].z += nrm[i].z * amt;
+            }
+
+            f.Require(FieldPostFlags.VolumePreserve | FieldPostFlags.CorrectiveSmooth
+                      | FieldPostFlags.AntiClip);
+            if (chk) CheckRef(ctx, f);
+        }
+
+        int workFrames, checksDone;
+        Vector3[] chkSnap, chkRef;
+
+        // The loop as it was before the per-component rewrite, adding into `outDc`.
+        internal void WriteRef(FieldContext ctx, DeformField f, Vector3[] outDc)
+        {
+            int n = ctx.n;
+            float[] mask = ctx.mask;
+            Vector3[] nrm = ctx.nrm;
             for (int i = 0; i < n; i++)
             {
                 float mi = mask != null ? mask[i] : 1f;
@@ -88,15 +140,22 @@ namespace SoftBodySuite.Field
                 float halo = f.halo[i];
                 float contactZone = Mathf.Min(halo * 6f, 1f);
                 float away = 1f - contactZone;
-                if (away <= 0f) continue;                       // under the collider: no swell
+                if (away <= 0f) continue;
                 float near = Mathf.Min(halo * 2.5f, 1f);
-                float ringW = 0.25f + 0.75f * near;             // a little extra just outside the dent
+                float ringW = 0.25f + 0.75f * near;
                 float amt = pressure * away * ringW * mi;
-                f.AddDisp(i, nrm[i] * amt, FieldAcc.Contact);
+                outDc[i] += nrm[i] * amt;
             }
+        }
 
-            f.Require(FieldPostFlags.VolumePreserve | FieldPostFlags.CorrectiveSmooth
-                      | FieldPostFlags.AntiClip);
+        void CheckRef(FieldContext ctx, DeformField f)
+        {
+            checksDone++;
+            int n = ctx.n;
+            if (chkRef == null || chkRef.Length != n) chkRef = new Vector3[n];
+            System.Array.Clear(chkRef, 0, n);
+            WriteRef(ctx, f, chkRef);
+            CarryCheck.Report("inflate", f.dispContact, chkSnap, chkRef, n);
         }
 
         public override void Describe(UiSchema schema)

@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.CompilerServices;
 
 namespace SoftBodySuite.Jello
 {
@@ -14,6 +15,7 @@ namespace SoftBodySuite.Jello
         public const float FadeTo = 0.020f;
 
         // 1 for cloth resting close to the skin, easing to 0 at `reach` (h = rest height, m)
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static float Weight(float h, float reach)
         {
             float lo = 0.5f * reach;
@@ -24,6 +26,7 @@ namespace SoftBodySuite.Jello
         }
 
         // how much of the rebuilt spot to use, by how far it is from the follow's result (m)
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static float Fade(float dist)
         {
             if (dist <= FadeFrom) return 1f;
@@ -40,6 +43,7 @@ namespace SoftBodySuite.Jello
         // The floor is the least gap, but never more than the cloth rested at (a cloth that sat
         // 0.3 mm off is not pushed to 1 mm for nothing), plus the sag. Cloth that already sits
         // higher than that floor keeps its rest height.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static float Height(float h0, bool fix, float gap, float sag)
         {
             float floor = (fix ? gap : (h0 < gap ? h0 : gap)) + sag;
@@ -50,6 +54,7 @@ namespace SoftBodySuite.Jello
         // de = the vector between the two skin points. For a circular arc of curvature k over
         // a chord L, (dn . de) = L*L*k and the middle of a flat edge drops L*L*k/8. Concave
         // skin (negative) leaves the cloth floating and needs no room.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static float EdgeSag(float dnx, float dny, float dnz, float dex, float dey, float dez)
         {
             float s = dnx * dex + dny * dey + dnz * dez;
@@ -58,6 +63,7 @@ namespace SoftBodySuite.Jello
 
         // The room to leave: the worst edge's bending over 6 (a triangle's middle drops a third
         // more than an edge's, and a crease is worse than a smooth arc), scaled by `curve`.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static float SagAllowance(float worstEdge, float curve)
         {
             float s = worstEdge * (curve / 6f);

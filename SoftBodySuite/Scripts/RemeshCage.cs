@@ -146,7 +146,7 @@ namespace SoftBodySuite.Jello
                                    Mathf.Max(0.0002f, 0.25f * typEdge));
             if (!keepPieces) oPiece = null;
             List<int> C = oPiece != null ? new List<int>(oPiece) : null;
-            TriGrid grid = new TriGrid(oP, oT, Mathf.Clamp(typEdge * 2f, 0.002f, 0.05f));
+            TriGrid grid = new TriGrid(oP, oT, Mathf.Clamp(typEdge * 2f, 0.002f, 0.05f), true);
             if (oPiece != null) grid.triPiece = TriPieces(oT, oPiece);
 
             // isotropic remesh (Botsch-Kobbelt style): split long, collapse short,
@@ -174,6 +174,8 @@ namespace SoftBodySuite.Jello
               .Append(area.ToString("0.0000")).Append(" m2, est ").Append(est.ToString("0")).Append(", L ")
               .Append(L.ToString("0.0000")).Append(", src edge mean ").Append((srcSum / Mathf.Max(1, oT.Length)).ToString("0.0000"))
               .Append(" max ").Append(srcMax.ToString("0.0000")).Append(", ceiling ").Append(vertCeiling).Append("; verts per pass");
+            Remesher rm = new Remesher(P, W, C, T);
+            long tSplit = 0, tCollapse = 0, tFlip = 0, tSmooth = 0, tk;
             for (int pass = 0; pass < passes && !budgetHit; pass++)
             {
                 stage = "remesh pass " + (pass + 1) + "/" + passes;
@@ -187,48 +189,61 @@ namespace SoftBodySuite.Jello
                 for (int i = 0; i < 8 && !splitStop; i++)
                 {
                     if (sw.ElapsedMilliseconds > BUDGET) { budgetHit = true; break; }
-                    if (P.Count > vertCeiling)
+                    if (rm.pn > vertCeiling)
                     {
                         splitStop = true;
                         note = "vert ceiling " + vertCeiling + " hit in pass " + (pass + 1) + ", stopped splitting (the cage keeps some long edges)";
                         break;
                     }
-                    if (SplitLong(P, W, C, T, L * 1.334f, sw, BUDGET) == 0) break;
+                    tk = sw.ElapsedTicks;
+                    int did = rm.SplitLong(L * 1.334f, sw, BUDGET);
+                    tSplit += sw.ElapsedTicks - tk;
+                    if (did == 0) break;
                 }
                 for (int i = 0; i < 24 && !budgetHit; i++)
                 {
                     if (sw.ElapsedMilliseconds > BUDGET) { budgetHit = true; break; }
-                    if (CollapseShort(P, W, T, L * 0.8f, L * 1.334f, sw, BUDGET) == 0) break;
+                    tk = sw.ElapsedTicks;
+                    int did = rm.CollapseShort(L * 0.8f, L * 1.334f, sw, BUDGET);
+                    tCollapse += sw.ElapsedTicks - tk;
+                    if (did == 0) break;
                 }
                 if (sw.ElapsedMilliseconds > BUDGET) budgetHit = true;
-                FlipEdges(P, T);
-                SmoothProject(P, C, T, grid);
-                st.Append(' ').Append(P.Count);
+                tk = sw.ElapsedTicks;
+                rm.FlipEdges();
+                tFlip += sw.ElapsedTicks - tk; tk = sw.ElapsedTicks;
+                rm.SmoothProject(grid);
+                tSmooth += sw.ElapsedTicks - tk;
+                st.Append(' ').Append(rm.pn);
             }
             stats = st.ToString();
             if (budgetHit && note.Length == 0)
                 note = "remesh time budget hit, using partially remeshed cage";
-            CompactUnused(P, W, C, T);
-            if (P.Count < 4 || T.Count < 3) return false;
-            stage = "binding (" + P.Count + " verts)";
+            rm.CompactUnused();
+            if (rm.pn < 4 || rm.tn < 3) return false;
+            stage = "binding (" + rm.pn + " verts)";
+            long tBind0 = sw.ElapsedTicks;
 
-            int ns = P.Count;
-            simRest = P.ToArray(); simTris = T.ToArray();
-            simPiece = C != null ? C.ToArray() : null;
+            int ns = rm.pn;
+            int[] Cf = rm.C;                                     // null when there is one piece
+            simRest = new Vector3[ns]; System.Array.Copy(rm.P, simRest, ns);
+            simTris = new int[rm.tn]; System.Array.Copy(rm.T, simTris, rm.tn);
+            simPiece = Cf != null ? Cf.Clone() as int[] : null;
             simWeight = new float[ns];
             bindA = new int[ns]; bindB = new int[ns]; bindC = new int[ns];
             barA = new float[ns]; barB = new float[ns]; barC = new float[ns];
             for (int i = 0; i < ns; i++)
             {
                 int bt; Vector3 cp, bar;
-                if (!grid.Nearest(simRest[i], C != null ? C[i] : -1, out bt, out cp, out bar)
-                    && (C == null || !grid.Nearest(simRest[i], out bt, out cp, out bar))) return false;
+                if (!grid.Nearest(simRest[i], Cf != null ? Cf[i] : -1, out bt, out cp, out bar)
+                    && (Cf == null || !grid.Nearest(simRest[i], out bt, out cp, out bar))) return false;
                 simRest[i] = cp;                                 // sit exactly on the surface
                 bindA[i] = oRep[oT[bt]]; bindB[i] = oRep[oT[bt + 1]]; bindC[i] = oRep[oT[bt + 2]];
                 barA[i] = bar.x; barB[i] = bar.y; barC[i] = bar.z;
                 simWeight[i] = oW[oT[bt]] * bar.x + oW[oT[bt + 1]] * bar.y + oW[oT[bt + 2]] * bar.z;
             }
 
+            long tProj0 = sw.ElapsedTicks;
             stage = "projection";
             // CAGE FACE NORMALS for the valley gate: raw winding from the remesher is not
             // guaranteed consistent, so canonicalize each face normal against the render
@@ -251,12 +266,12 @@ namespace SoftBodySuite.Jello
             // face opposite directions, so Euclidean-nearest-but-wrong-wall triangles are
             // rejected and each wall rides its OWN side. Falls back to plain nearest when
             // nothing passes (valley floor, degenerate normals): never worse than before.
-            TriGrid sgrid = new TriGrid(simRest, simTris, Mathf.Max(L * 2f, 0.01f));
+            TriGrid sgrid = new TriGrid(simRest, simTris, Mathf.Max(L * 2f, 0.01f), true);
             sgrid.triNormals = mNrm != null ? triN : null;
-            if (C != null)
+            if (Cf != null)
             {
                 int[] sp = new int[nTri];
-                for (int t = 0; t < nTri; t++) sp[t] = C[simTris[t * 3]];
+                for (int t = 0; t < nTri; t++) sp[t] = Cf[simTris[t * 3]];
                 sgrid.triPiece = sp;
             }
             projGrid = sgrid;   // kept alive: follower meshes bind against the same gated grid
@@ -296,6 +311,7 @@ namespace SoftBodySuite.Jello
             pV = jV.ToArray(); pA = jA.ToArray(); pB = jB.ToArray(); pC = jC.ToArray();
             pwA = jwA.ToArray(); pwB = jwB.ToArray(); pwC = jwC.ToArray();
 
+            long tAdj0 = sw.ElapsedTicks;
             simBaked = new Vector3[ns]; simNormals = new Vector3[ns]; simDisp = new Vector3[ns];
             // cage graph adjacency for the pre-projection displacement smoothers
             {
@@ -311,6 +327,12 @@ namespace SoftBodySuite.Jello
                 cageNbr = new int[ns][];
                 for (int i = 0; i < ns; i++) cageNbr[i] = adj[i].ToArray();
             }
+            double msTick = 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+            stats += "; ms: split " + (tSplit * msTick).ToString("0") + ", collapse " + (tCollapse * msTick).ToString("0")
+                + ", flip " + (tFlip * msTick).ToString("0") + ", smooth " + (tSmooth * msTick).ToString("0")
+                + ", bind " + ((tProj0 - tBind0) * msTick).ToString("0") + ", projection " + ((tAdj0 - tProj0) * msTick).ToString("0")
+                + ", adjacency " + ((sw.ElapsedTicks - tAdj0) * msTick).ToString("0")
+                + ", total " + sw.ElapsedMilliseconds;
             stage = "done";
             return true;
         }
@@ -387,11 +409,30 @@ namespace SoftBodySuite.Jello
         {
             if (delta == null || outArr == null || outArr.Length != simBaked.Length) return;
             // every cage node writes only its own slot: split across cores, same numbers
-            SoftBodySuite.Field.ParallelLoop.For(simBaked.Length, CAGE_PAR_MIN, delegate (int lo, int hi)
+            bool ck = CkDue(CK_DELTA);
+            idDelta = delta; idOut = outArr;
+            if (idBody == null) idBody = InterpDeltaRange;
+            SoftBodySuite.Field.ParallelLoop.For(simBaked.Length, CAGE_PAR_MIN, idBody);
+            if (ck)
             {
-                for (int i = lo; i < hi; i++)
-                    outArr[i] = delta[bindA[i]] * barA[i] + delta[bindB[i]] * barB[i] + delta[bindC[i]] * barC[i];
-            });
+                int n = outArr.Length;
+                CkSize(ref ckA, n);
+                for (int i = 0; i < n; i++)
+                    ckA[i] = delta[bindA[i]] * barA[i] + delta[bindB[i]] * barB[i] + delta[bindC[i]] * barC[i];
+                int diff = 0; float big = 0f;
+                CkCompare(outArr, ckA, n, ref diff, ref big);
+                CkPost(CK_DELTA, diff, n, big);
+            }
+        }
+        // the loop bodies below are made once per cage and read their inputs from fields, so a
+        // frame's calls allocate no closure or delegate (a cage is driven by one thread at a time)
+        Vector3[] idDelta, idOut;
+        System.Action<int, int> idBody;
+        void InterpDeltaRange(int lo, int hi)
+        {
+            Vector3[] delta = idDelta, outArr = idOut;
+            for (int i = lo; i < hi; i++)
+                outArr[i] = delta[bindA[i]] * barA[i] + delta[bindB[i]] * barB[i] + delta[bindC[i]] * barC[i];
         }
 
         // The jell-o stage's two cage samples in one pass, taken BEFORE its body pass scales
@@ -404,11 +445,13 @@ namespace SoftBodySuite.Jello
         {
             Vector3[] oa, ca;
             if (!InterpShownTargets(disp, outArr, bv, ud, cleanArr, out oa, out ca)) return;
-            SoftBodySuite.Field.ParallelLoop.For(simBaked.Length, CAGE_PAR_MIN, delegate (int lo, int hi)
-            {
-                InterpShownRange(disp, scale, js, oa, bv, ud, ca, lo, hi);
-            });
+            isDisp = disp; isScale = scale; isJs = js; isOa = oa; isBv = bv; isUd = ud; isCa = ca;
+            if (isBody == null) isBody = InterpShownBody;
+            SoftBodySuite.Field.ParallelLoop.For(simBaked.Length, CAGE_PAR_MIN, isBody);
         }
+        Vector3[] isDisp, isOa, isBv, isUd, isCa; bool isScale; float isJs;
+        System.Action<int, int> isBody;
+        void InterpShownBody(int lo, int hi) { InterpShownRange(isDisp, isScale, isJs, isOa, isBv, isUd, isCa, lo, hi); }
 
         // The outputs InterpShownAndClean writes (null = skipped); false = it writes none.
         public bool InterpShownTargets(Vector3[] disp, Vector3[] outArr, Vector3[] bv, Vector3[] ud, Vector3[] cleanArr,
@@ -445,29 +488,36 @@ namespace SoftBodySuite.Jello
         public void InterpBaked(Vector3[] baked, Vector3[] normals)
         {
             bool ck = CkDue(CK_INTERP);
-            SoftBodySuite.Field.ParallelLoop.For(simBaked.Length, CAGE_INTERP_MIN, delegate (int lo, int hi)
-            {
-                for (int i = lo; i < hi; i++)
-                {
-                    int ia = bindA[i], ib = bindB[i], ic = bindC[i];
-                    float wa = barA[i], wb = barB[i], wc = barC[i];
-                    Vector3 pa = baked[ia], pb = baked[ib], pc = baked[ic];
-                    float t1x = pa.x * wa, t1y = pa.y * wa, t1z = pa.z * wa;
-                    float t2x = pb.x * wb, t2y = pb.y * wb, t2z = pb.z * wb;
-                    float s1x = t1x + t2x, s1y = t1y + t2y, s1z = t1z + t2z;
-                    float t3x = pc.x * wc, t3y = pc.y * wc, t3z = pc.z * wc;
-                    simBaked[i] = new Vector3(s1x + t3x, s1y + t3y, s1z + t3z);
-                    Vector3 na = normals[ia], nb = normals[ib], nc = normals[ic];
-                    float u1x = na.x * wa, u1y = na.y * wa, u1z = na.z * wa;
-                    float u2x = nb.x * wb, u2y = nb.y * wb, u2z = nb.z * wb;
-                    float v1x = u1x + u2x, v1y = u1y + u2y, v1z = u1z + u2z;
-                    float u3x = nc.x * wc, u3y = nc.y * wc, u3z = nc.z * wc;
-                    float nx = v1x + u3x, ny = v1y + u3y, nz = v1z + u3z;
-                    float m = (float)System.Math.Sqrt(nx * nx + ny * ny + nz * nz);
-                    simNormals[i] = m > 1e-9f ? new Vector3(nx / m, ny / m, nz / m) : Vector3.up;
-                }
-            });
+            ibBaked = baked; ibNormals = normals;
+            if (ibBody == null) ibBody = InterpBakedRange;
+            SoftBodySuite.Field.ParallelLoop.For(simBaked.Length, CAGE_INTERP_MIN, ibBody);
             if (ck) InterpBakedCheck(baked, normals);
+        }
+
+        Vector3[] ibBaked, ibNormals;
+        System.Action<int, int> ibBody;
+        void InterpBakedRange(int lo, int hi)
+        {
+            Vector3[] baked = ibBaked, normals = ibNormals;
+            for (int i = lo; i < hi; i++)
+            {
+                int ia = bindA[i], ib = bindB[i], ic = bindC[i];
+                float wa = barA[i], wb = barB[i], wc = barC[i];
+                Vector3 pa = baked[ia], pb = baked[ib], pc = baked[ic];
+                float t1x = pa.x * wa, t1y = pa.y * wa, t1z = pa.z * wa;
+                float t2x = pb.x * wb, t2y = pb.y * wb, t2z = pb.z * wb;
+                float s1x = t1x + t2x, s1y = t1y + t2y, s1z = t1z + t2z;
+                float t3x = pc.x * wc, t3y = pc.y * wc, t3z = pc.z * wc;
+                simBaked[i] = new Vector3(s1x + t3x, s1y + t3y, s1z + t3z);
+                Vector3 na = normals[ia], nb = normals[ib], nc = normals[ic];
+                float u1x = na.x * wa, u1y = na.y * wa, u1z = na.z * wa;
+                float u2x = nb.x * wb, u2y = nb.y * wb, u2z = nb.z * wb;
+                float v1x = u1x + u2x, v1y = u1y + u2y, v1z = u1z + u2z;
+                float u3x = nc.x * wc, u3y = nc.y * wc, u3z = nc.z * wc;
+                float nx = v1x + u3x, ny = v1y + u3y, nz = v1z + u3z;
+                float m = (float)System.Math.Sqrt(nx * nx + ny * ny + nz * nz);
+                simNormals[i] = m > 1e-9f ? new Vector3(nx / m, ny / m, nz / m) : Vector3.up;
+            }
         }
 
         // (public for the jell-o stage's own check of a worker-side InterpBaked)
@@ -501,10 +551,9 @@ namespace SoftBodySuite.Jello
             Vector3[] sd = simDisp;
             bool ck = CkDue(CK_PROJECT);
             if (ck) { CkSize(ref ckP, disp.Length); System.Array.Copy(disp, ckP, disp.Length); }
-            SoftBodySuite.Field.ParallelLoop.For(pV.Length, 2048, delegate (int lo, int hi)
-            {
-                ProjectRange(disp, sd, lo, hi);
-            });
+            prDisp = disp; prSd = sd;
+            if (prBody == null) prBody = ProjectBody;
+            SoftBodySuite.Field.ParallelLoop.For(pV.Length, 2048, prBody);
             if (ck)
             {
                 ProjectRef(ckP, sd);
@@ -513,6 +562,10 @@ namespace SoftBodySuite.Jello
                 CkPost(CK_PROJECT, diff, disp.Length, big);
             }
         }
+
+        Vector3[] prDisp, prSd;
+        System.Action<int, int> prBody;
+        void ProjectBody(int lo, int hi) { ProjectRange(prDisp, prSd, lo, hi); }
 
         // Project's loop over the projected verts [lo, hi) of pV, reading the cage field sd
         public void ProjectRange(Vector3[] disp, Vector3[] sd, int lo, int hi)
@@ -555,24 +608,9 @@ namespace SoftBodySuite.Jello
             if (ck) { CkSize(ref ckA, n); System.Array.Copy(arr, ckA, n); }
             // Jacobi passes as one job: even passes read arr and write tmp, odd ones the other
             // way round, each node its own slot. An odd count ends in tmp: copied back once.
-            int[][] nbr = cageNbr;
-            SoftBodySuite.Field.ParallelLoop.ForPasses(passes, n, CAGE_PAR_MIN, delegate (int pass, int lo, int hi)
-            {
-                Vector3[] src = (pass & 1) == 0 ? arr : tmp, dst = (pass & 1) == 0 ? tmp : arr;
-                for (int i = lo; i < hi; i++)
-                {
-                    int[] nb = nbr[i];
-                    if (nb.Length < 2) { dst[i] = src[i]; continue; }
-                    float ax = 0f, ay = 0f, az = 0f;
-                    for (int j = 0; j < nb.Length; j++) { Vector3 v = src[nb[j]]; ax = ax + v.x; ay = ay + v.y; az = az + v.z; }
-                    float dn = nb.Length;
-                    ax = ax / dn; ay = ay / dn; az = az / dn;
-                    Vector3 s = src[i];
-                    float dx = ax - s.x, dy = ay - s.y, dz = az - s.z;
-                    float ex = dx * 0.5f, ey = dy * 0.5f, ez = dz * 0.5f;
-                    dst[i] = new Vector3(s.x + ex, s.y + ey, s.z + ez);
-                }
-            });
+            saArr = arr; saTmp = tmp;
+            if (saBody == null) saBody = SmoothArrayPass;
+            SoftBodySuite.Field.ParallelLoop.ForPasses(passes, n, CAGE_PAR_MIN, saBody);
             if (passes > 0 && (passes & 1) == 1) System.Array.Copy(tmp, arr, n);
             if (ck)
             {
@@ -584,6 +622,27 @@ namespace SoftBodySuite.Jello
             }
         }
         Vector3[] tmpDisp2;
+        Vector3[] saArr, saTmp;
+        System.Action<int, int, int> saBody;
+        void SmoothArrayPass(int pass, int lo, int hi)
+        {
+            Vector3[] arr = saArr, tmp = saTmp;
+            int[][] nbr = cageNbr;
+            Vector3[] src = (pass & 1) == 0 ? arr : tmp, dst = (pass & 1) == 0 ? tmp : arr;
+            for (int i = lo; i < hi; i++)
+            {
+                int[] nb = nbr[i];
+                if (nb.Length < 2) { dst[i] = src[i]; continue; }
+                float ax = 0f, ay = 0f, az = 0f;
+                for (int j = 0; j < nb.Length; j++) { Vector3 v = src[nb[j]]; ax = ax + v.x; ay = ay + v.y; az = az + v.z; }
+                float dn = nb.Length;
+                ax = ax / dn; ay = ay / dn; az = az / dn;
+                Vector3 s = src[i];
+                float dx = ax - s.x, dy = ay - s.y, dz = az - s.z;
+                float ex = dx * 0.5f, ey = dy * 0.5f, ez = dz * 0.5f;
+                dst[i] = new Vector3(s.x + ex, s.y + ey, s.z + ez);
+            }
+        }
 
         // the old SmoothArray, serial (every node writes its own slot, so the same numbers)
         void SmoothArrayRef(Vector3[] arr, Vector3[] tmp, int passes)
@@ -616,11 +675,9 @@ namespace SoftBodySuite.Jello
             // round, each node its own slot (fewer than 2 neighbours copies). Ending on the
             // buffer the old swap after every pass ended on gives the same numbers.
             Vector3[] A = simDisp, B = tmpDisp;
-            int tp = taubinPasses;
-            SoftBodySuite.Field.ParallelLoop.ForPasses(P, n, CAGE_PAR_MIN, delegate (int pass, int lo, int hi)
-            {
-                SmoothRange(A, B, tp, pass, lo, hi);
-            });
+            sdA = A; sdB = B; sdTp = taubinPasses;
+            if (sdBody == null) sdBody = SmoothDispPass;
+            SoftBodySuite.Field.ParallelLoop.ForPasses(P, n, CAGE_PAR_MIN, sdBody);
             if (P > 0 && (P & 1) == 1) { simDisp = B; tmpDisp = A; }
             if (ck)
             {
@@ -631,6 +688,10 @@ namespace SoftBodySuite.Jello
                 CkPost(CK_SMOOTH, diff, n, big);
             }
         }
+
+        Vector3[] sdA, sdB; int sdTp;
+        System.Action<int, int, int> sdBody;
+        void SmoothDispPass(int pass, int lo, int hi) { SmoothRange(sdA, sdB, sdTp, pass, lo, hi); }
 
         // Pass `pass` of SmoothDisp's job over the nodes [lo, hi) (tp = its Taubin passes)
         public void SmoothRange(Vector3[] A, Vector3[] B, int tp, int pass, int lo, int hi)
@@ -713,8 +774,8 @@ namespace SoftBodySuite.Jello
         // inputs and every value must match exactly: float ==, so -0 equals +0, and two NaNs
         // count as equal. The field can call these on its solve thread, so the line is
         // queued here and the jell-o stage logs it on the main thread (TakeCheckLog).
-        const int CK_SMOOTH = 0, CK_ARRAY = 1, CK_PROJECT = 2, CK_INTERP = 3, CK_N = 4;
-        static readonly string[] CkNames = { "cage smooth", "cage smooth array", "cage project", "cage interp" };
+        const int CK_SMOOTH = 0, CK_ARRAY = 1, CK_PROJECT = 2, CK_INTERP = 3, CK_DELTA = 4, CK_N = 5;
+        static readonly string[] CkNames = { "cage smooth", "cage smooth array", "cage project", "cage interp", "cage interp delta" };
         static readonly int[] ckClaims = new int[CK_N];
         readonly int[] ckTick = new int[CK_N];
         Vector3[] ckA, ckB, ckP;
@@ -857,6 +918,7 @@ namespace SoftBodySuite.Jello
             P.Add(mvp[rv]); W.Add(wRep[rep]); repOf.Add(rv);   // repOf stores a RENDER index (for baked[] binding)
             return l;
         }
+        static long EKey(int a, int b) { return a < b ? ((long)a << 32) | (uint)b : ((long)b << 32) | (uint)a; }
         static float MaxEdge(Vector3[] P, int[] T)
         {
             float mx = 0.001f;
@@ -868,50 +930,6 @@ namespace SoftBodySuite.Jello
                 }
             return mx;
         }
-        static long EKey(int a, int b) { return a < b ? ((long)a << 32) | (uint)b : ((long)b << 32) | (uint)a; }
-        static Dictionary<long, List<int>> EdgeTris(List<int> T)
-        {
-            Dictionary<long, List<int>> e2t = new Dictionary<long, List<int>>();
-            for (int t = 0; t < T.Count; t += 3)
-            {
-                if (T[t] < 0) continue;
-                for (int e = 0; e < 3; e++)
-                {
-                    long k = EKey(T[t + e], T[t + (e + 1) % 3]);
-                    List<int> l;
-                    if (!e2t.TryGetValue(k, out l)) { l = new List<int>(2); e2t[k] = l; }
-                    l.Add(t);
-                }
-            }
-            return e2t;
-        }
-        static void Compact(List<int> T)
-        {
-            int w = 0;
-            for (int t = 0; t < T.Count; t += 3)
-            {
-                if (T[t] < 0) continue;
-                T[w] = T[t]; T[w + 1] = T[t + 1]; T[w + 2] = T[t + 2]; w += 3;
-            }
-            T.RemoveRange(w, T.Count - w);
-        }
-        static void CompactUnused(List<Vector3> P, List<float> W, List<int> C, List<int> T)
-        {
-            int n = P.Count;
-            int[] map = new int[n]; for (int i = 0; i < n; i++) map[i] = -1;
-            List<Vector3> nP = new List<Vector3>(n); List<float> nW = new List<float>(n);
-            List<int> nC = C != null ? new List<int>(n) : null;
-            for (int t = 0; t < T.Count; t++)
-            {
-                int v = T[t];
-                if (map[v] < 0) { map[v] = nP.Count; nP.Add(P[v]); nW.Add(W[v]); if (nC != null) nC.Add(C[v]); }
-                T[t] = map[v];
-            }
-            P.Clear(); P.AddRange(nP);
-            W.Clear(); W.AddRange(nW);
-            if (C != null) { C.Clear(); C.AddRange(nC); }
-        }
-
         // Which piece of the surface each vertex is on, pieces being joined by triangles;
         // null when it is all one piece.
         static int[] Pieces(int nv, int[] T, out int count)
@@ -1064,189 +1082,487 @@ namespace SoftBodySuite.Jello
             return tp;
         }
 
-        static int SplitLong(List<Vector3> P, List<float> W, List<int> C, List<int> T, float hi, System.Diagnostics.Stopwatch sw, long budget)
+        // ==================== remesh operators ====================
+        // The remesher works on flat arrays. Every sweep numbers the mesh's edges in the order
+        // their first triangle meets them (the order a dictionary keyed by edge would list
+        // them) and chains the triangles of each edge in ascending order, so every loop below
+        // visits edges and triangles in the sequence the dictionary version did and the
+        // cage comes out the same. All scratch is kept between sweeps.
+        sealed class Remesher
         {
-            int changed = 0;
-            Dictionary<long, List<int>> e2t = EdgeTris(T);
-            List<long> longs = new List<long>();
-            foreach (KeyValuePair<long, List<int>> kv in e2t)
+            public Vector3[] P; public float[] W; public int[] C; public int pn;   // vertices (C: piece of each, or null)
+            public int[] T; public int tn;                                          // triangle corners, -1 in the first corner = dead
+
+            // edge table of the current sweep
+            long[] hKey; int[] hVal; int hMask;       // open addressing, value = edge id + 1
+            int[] eLo, eHi, eCount, eHead, eTail;     // per edge id: end vertices (lo < hi), triangle count, first / last half-edge
+            int[] nextH;                              // per half-edge (a corner index of T): the next one on the same edge, or -1
+            int ne;
+
+            // scratch for the operators
+            int[] adjStart, adj, vtStart, vt, fill, val;
+            bool[] boundary, touched;
+            bool[] triTouched;
+            int[] longs;
+            Vector3[] cen; int[] cnt;
+            float[] sKey; int[] sVal; int sn;         // the short edges of a sweep: length, edge id
+
+            Remesher() { }
+
+            public Remesher(List<Vector3> p, List<float> w, List<int> c, List<int> t)
             {
-                int a = (int)(kv.Key >> 32), b = (int)(kv.Key & 0xFFFFFFFFL);
-                if ((P[a] - P[b]).magnitude > hi) longs.Add(kv.Key);
+                pn = p.Count; tn = t.Count;
+                int pc = System.Math.Max(pn * 2, 1024), tc = System.Math.Max(tn * 2, 4096);
+                P = new Vector3[pc]; W = new float[pc]; C = c != null ? new int[pc] : null; T = new int[tc];
+                p.CopyTo(P); w.CopyTo(W); if (c != null) c.CopyTo(C); t.CopyTo(T);
             }
-            HashSet<int> touched = new HashSet<int>();
-            for (int i = 0; i < longs.Count; i++)
+
+            void EnsureP(int need)
             {
-                if ((i & 1023) == 0 && sw.ElapsedMilliseconds > budget) break;
-                int u = (int)(longs[i] >> 32), v = (int)(longs[i] & 0xFFFFFFFFL);
-                List<int> ts = e2t[longs[i]];
-                bool bad = false;
-                for (int j = 0; j < ts.Count; j++) if (T[ts[j]] < 0 || touched.Contains(ts[j])) { bad = true; break; }
-                if (bad) continue;
-                int mid = P.Count;
-                P.Add((P[u] + P[v]) * 0.5f); W.Add((W[u] + W[v]) * 0.5f);
-                if (C != null) C.Add(C[u]);
-                changed++;
-                for (int j = 0; j < ts.Count; j++)
+                if (need <= P.Length) return;
+                int n = System.Math.Max(need, P.Length * 2);
+                System.Array.Resize(ref P, n); System.Array.Resize(ref W, n);
+                if (C != null) System.Array.Resize(ref C, n);
+            }
+            void EnsureT(int need)
+            {
+                if (need <= T.Length) return;
+                System.Array.Resize(ref T, System.Math.Max(need, T.Length * 2));
+            }
+            static void Size<A>(ref A[] a, int n)
+            {
+                if (a == null || a.Length < n) a = new A[System.Math.Max(n, a == null ? 0 : a.Length * 2)];
+            }
+
+            // ---- edge table
+            static int Mix(long key) { return (int)((ulong)key * 11400714819323198485UL >> 32); }
+
+            void BuildEdges()
+            {
+                int slots = tn;
+                int want = 64; while (want < slots * 2) want <<= 1;
+                if (hKey == null || hKey.Length < want) { hKey = new long[want]; hVal = new int[want]; }
+                else System.Array.Clear(hVal, 0, want);
+                hMask = want - 1;
+                Size(ref eLo, slots); Size(ref eHi, slots); Size(ref eCount, slots); Size(ref eHead, slots); Size(ref eTail, slots);
+                Size(ref nextH, slots);
+                ne = 0;
+                for (int t = 0; t < tn; t += 3)
                 {
-                    int t = ts[j];
-                    touched.Add(t);
-                    int i0 = T[t], i1 = T[t + 1], i2 = T[t + 2];
-                    T[t] = -1;
-                    int[] tri = { i0, i1, i2 };
+                    if (T[t] < 0) continue;
                     for (int e = 0; e < 3; e++)
                     {
-                        int a = tri[e], b = tri[(e + 1) % 3], c = tri[(e + 2) % 3];
-                        if ((a == u && b == v) || (a == v && b == u))
+                        int a = T[t + e], b = T[t + (e + 1) % 3];
+                        int lo = a < b ? a : b, hi = a < b ? b : a;
+                        long key = ((long)lo << 32) | (uint)hi;
+                        int h = t + e;
+                        int s = Mix(key) & hMask;
+                        for (; ; )
                         {
-                            T.Add(a); T.Add(mid); T.Add(c);
-                            T.Add(mid); T.Add(b); T.Add(c);
-                            break;
+                            int v = hVal[s];
+                            if (v == 0)
+                            {
+                                int id = ne++;
+                                hKey[s] = key; hVal[s] = id + 1;
+                                eLo[id] = lo; eHi[id] = hi; eCount[id] = 1; eHead[id] = h; eTail[id] = h;
+                                nextH[h] = -1;
+                                break;
+                            }
+                            if (hKey[s] == key)
+                            {
+                                int id = v - 1;
+                                nextH[eTail[id]] = h; eTail[id] = h; nextH[h] = -1; eCount[id]++;
+                                break;
+                            }
+                            s = (s + 1) & hMask;
                         }
                     }
                 }
             }
-            Compact(T);
-            return changed;
-        }
 
-        static int CollapseShort(List<Vector3> P, List<float> W, List<int> T, float lo, float hi, System.Diagnostics.Stopwatch sw, long budget)
-        {
-            int changed = 0;
-            Dictionary<long, List<int>> e2t = EdgeTris(T);
-            int n = P.Count;
-            bool[] boundary = new bool[n];
-            List<int>[] vadj = new List<int>[n];
-            for (int i = 0; i < n; i++) vadj[i] = new List<int>(8);
-            foreach (KeyValuePair<long, List<int>> kv in e2t)
+            // id of the edge a-b in the table of the last BuildEdges, or -1
+            int FindEdge(int a, int b)
             {
-                int a = (int)(kv.Key >> 32), b = (int)(kv.Key & 0xFFFFFFFFL);
-                vadj[a].Add(b); vadj[b].Add(a);
-                if (kv.Value.Count < 2) { boundary[a] = true; boundary[b] = true; }
-            }
-            List<int>[] vtris = new List<int>[n];
-            for (int i = 0; i < n; i++) vtris[i] = new List<int>(8);
-            for (int t = 0; t < T.Count; t += 3)
-            {
-                if (T[t] < 0) continue;
-                vtris[T[t]].Add(t); vtris[T[t + 1]].Add(t); vtris[T[t + 2]].Add(t);
-            }
-            bool[] touched = new bool[n];
-            // shortest edges first: they are the instability we exist to remove, and
-            // collapsing them first frees their neighbourhoods for the next sweep
-            List<KeyValuePair<float, long>> shorts = new List<KeyValuePair<float, long>>();
-            foreach (KeyValuePair<long, List<int>> kv in e2t)
-            {
-                int a2 = (int)(kv.Key >> 32), b2 = (int)(kv.Key & 0xFFFFFFFFL);
-                float len = (P[a2] - P[b2]).magnitude;
-                if (len < lo && !boundary[a2] && !boundary[b2]) shorts.Add(new KeyValuePair<float, long>(len, kv.Key));
-            }
-            shorts.Sort(CmpLen);
-            for (int si = 0; si < shorts.Count; si++)
-            {
-                if ((si & 1023) == 0 && sw.ElapsedMilliseconds > budget) break;
-                int u = (int)(shorts[si].Value >> 32), v = (int)(shorts[si].Value & 0xFFFFFFFFL);
-                if (touched[u] || touched[v]) continue;
-                Vector3 mid = (P[u] + P[v]) * 0.5f;
-                bool ok = true;
-                for (int j = 0; j < vadj[u].Count && ok; j++) { int q = vadj[u][j]; if (q != v && (mid - P[q]).magnitude > hi) ok = false; }
-                for (int j = 0; j < vadj[v].Count && ok; j++) { int q = vadj[v][j]; if (q != u && (mid - P[q]).magnitude > hi) ok = false; }
-                if (!ok) continue;
-                P[u] = mid; W[u] = (W[u] + W[v]) * 0.5f;
-                for (int j = 0; j < vtris[v].Count; j++)
+                int lo = a < b ? a : b, hi = a < b ? b : a;
+                long key = ((long)lo << 32) | (uint)hi;
+                int s = Mix(key) & hMask;
+                for (; ; )
                 {
-                    int t = vtris[v][j];
-                    if (T[t] < 0) continue;
-                    bool hasU = (T[t] == u || T[t + 1] == u || T[t + 2] == u);
-                    if (hasU) { T[t] = -1; continue; }
-                    for (int e = 0; e < 3; e++) if (T[t + e] == v) T[t + e] = u;
-                    vtris[u].Add(t);
+                    int v = hVal[s];
+                    if (v == 0) return -1;
+                    if (hKey[s] == key) return v - 1;
+                    s = (s + 1) & hMask;
                 }
-                touched[u] = true; touched[v] = true;
-                for (int j = 0; j < vadj[u].Count; j++) touched[vadj[u][j]] = true;
-                for (int j = 0; j < vadj[v].Count; j++) touched[vadj[v][j]] = true;
-                changed++;
             }
-            Compact(T);
-            return changed;
-        }
-        static int CmpLen(KeyValuePair<float, long> a, KeyValuePair<float, long> b) { return a.Key.CompareTo(b.Key); }
 
-        static void FlipEdges(List<Vector3> P, List<int> T)
-        {
-            Dictionary<long, List<int>> e2t = EdgeTris(T);
-            int n = P.Count;
-            int[] val = new int[n];
-            bool[] boundary = new bool[n];
-            foreach (KeyValuePair<long, List<int>> kv in e2t)
+            // drop the dead triangles, keep the order of the rest
+            void CompactTris()
             {
-                int a = (int)(kv.Key >> 32), b = (int)(kv.Key & 0xFFFFFFFFL);
-                val[a]++; val[b]++;
-                if (kv.Value.Count < 2) { boundary[a] = true; boundary[b] = true; }
+                int w = 0;
+                for (int t = 0; t < tn; t += 3)
+                {
+                    if (T[t] < 0) continue;
+                    T[w] = T[t]; T[w + 1] = T[t + 1]; T[w + 2] = T[t + 2]; w += 3;
+                }
+                tn = w;
             }
-            HashSet<int> touched = new HashSet<int>();
-            foreach (KeyValuePair<long, List<int>> kv in e2t)
-            {
-                if (kv.Value.Count != 2) continue;
-                int t1 = kv.Value[0], t2 = kv.Value[1];
-                if (T[t1] < 0 || T[t2] < 0 || touched.Contains(t1) || touched.Contains(t2)) continue;
-                int u = (int)(kv.Key >> 32), v = (int)(kv.Key & 0xFFFFFFFFL);
-                int a = Third(T, t1, u, v), b = Third(T, t2, u, v);
-                if (a < 0 || b < 0 || a == b) continue;
-                if (e2t.ContainsKey(EKey(a, b))) continue;
-                if (val[u] <= 3 || val[v] <= 3) continue;
-                int before = Dev(val[u], boundary[u]) + Dev(val[v], boundary[v]) + Dev(val[a], boundary[a]) + Dev(val[b], boundary[b]);
-                int after = Dev(val[u] - 1, boundary[u]) + Dev(val[v] - 1, boundary[v]) + Dev(val[a] + 1, boundary[a]) + Dev(val[b] + 1, boundary[b]);
-                if (after >= before) continue;
-                int du = u, dv = v;
-                bool fwd = false;
-                for (int e = 0; e < 3 && !fwd; e++)
-                    if (T[t1 + e] == u && T[t1 + (e + 1) % 3] == v) fwd = true;
-                if (!fwd) { du = v; dv = u; }
-                // t1=(du,dv,a), t2=(dv,du,b)  ->  (du,b,a) and (dv,a,b)
-                T[t1] = du; T[t1 + 1] = b; T[t1 + 2] = a;
-                T[t2] = dv; T[t2 + 1] = a; T[t2 + 2] = b;
-                val[du]--; val[dv]--; val[a]++; val[b]++;
-                touched.Add(t1); touched.Add(t2);
-            }
-        }
-        static int Third(List<int> T, int t, int u, int v)
-        {
-            for (int e = 0; e < 3; e++) { int x = T[t + e]; if (x != u && x != v) return x; }
-            return -1;
-        }
-        static int Dev(int valence, bool bnd) { int d = valence - (bnd ? 4 : 6); return d < 0 ? -d : d; }
 
-        static void SmoothProject(List<Vector3> P, List<int> C, List<int> T, TriGrid grid)
-        {
-            Dictionary<long, List<int>> e2t = EdgeTris(T);
-            int n = P.Count;
-            bool[] boundary = new bool[n];
-            Vector3[] cen = new Vector3[n]; int[] cnt = new int[n];
-            foreach (KeyValuePair<long, List<int>> kv in e2t)
+            // Drop the vertices no triangle uses, numbering the rest by first use.
+            public void CompactUnused()
             {
-                int a = (int)(kv.Key >> 32), b = (int)(kv.Key & 0xFFFFFFFFL);
-                cen[a] += P[b]; cnt[a]++; cen[b] += P[a]; cnt[b]++;
-                if (kv.Value.Count < 2) { boundary[a] = true; boundary[b] = true; }
+                int n = pn;
+                int[] map = new int[n]; for (int i = 0; i < n; i++) map[i] = -1;
+                Vector3[] nP = new Vector3[n]; float[] nW = new float[n];
+                int[] nC = C != null ? new int[n] : null;
+                int k = 0;
+                for (int t = 0; t < tn; t++)
+                {
+                    int v = T[t];
+                    if (map[v] < 0) { map[v] = k; nP[k] = P[v]; nW[k] = W[v]; if (nC != null) nC[k] = C[v]; k++; }
+                    T[t] = map[v];
+                }
+                System.Array.Resize(ref nP, k); System.Array.Resize(ref nW, k);
+                if (nC != null) System.Array.Resize(ref nC, k);
+                P = nP; W = nW; C = nC; pn = k;
             }
-            for (int i = 0; i < n; i++)
+
+            // ---- split
+            public int SplitLong(float hi, System.Diagnostics.Stopwatch sw, long budget)
             {
-                if (boundary[i] || cnt[i] < 3) continue;
-                Vector3 target = P[i] + (cen[i] / cnt[i] - P[i]) * 0.5f;
-                int bt; Vector3 cp, bar;
-                P[i] = grid.Nearest(target, C != null ? C[i] : -1, out bt, out cp, out bar) ? cp : target;
+                int changed = 0;
+                BuildEdges();
+                Size(ref longs, ne);
+                int nl = 0;
+                for (int e = 0; e < ne; e++)
+                    if ((P[eLo[e]] - P[eHi[e]]).magnitude > hi) longs[nl++] = e;
+                for (int i = 0; i < nl; i++)
+                {
+                    if ((i & 1023) == 0 && sw.ElapsedMilliseconds > budget) break;
+                    int e = longs[i];
+                    int u = eLo[e], v = eHi[e];
+                    bool bad = false;
+                    for (int h = eHead[e]; h >= 0; h = nextH[h])
+                        if (T[h - h % 3] < 0) { bad = true; break; }
+                    if (bad) continue;
+                    int mid = pn;
+                    EnsureP(pn + 1);
+                    P[mid] = (P[u] + P[v]) * 0.5f; W[mid] = (W[u] + W[v]) * 0.5f;
+                    if (C != null) C[mid] = C[u];
+                    pn++;
+                    changed++;
+                    EnsureT(tn + 3 * 2 * eCount[e]);
+                    for (int h = eHead[e]; h >= 0; h = nextH[h])
+                    {
+                        int t = h - h % 3;
+                        int i0 = T[t], i1 = T[t + 1], i2 = T[t + 2];
+                        T[t] = -1;
+                        for (int k = 0; k < 3; k++)
+                        {
+                            int a = k == 0 ? i0 : (k == 1 ? i1 : i2);
+                            int b = k == 0 ? i1 : (k == 1 ? i2 : i0);
+                            int c = k == 0 ? i2 : (k == 1 ? i0 : i1);
+                            if ((a == u && b == v) || (a == v && b == u))
+                            {
+                                T[tn] = a; T[tn + 1] = mid; T[tn + 2] = c;
+                                T[tn + 3] = mid; T[tn + 4] = b; T[tn + 5] = c;
+                                tn += 6;
+                                break;
+                            }
+                        }
+                    }
+                }
+                CompactTris();
+                return changed;
+            }
+
+            // ---- collapse
+            static int CmpLen(KeyValuePair<float, int> a, KeyValuePair<float, int> b) { return a.Key.CompareTo(b.Key); }
+
+            // the short interior edges in edge order, unsorted
+            void FillShorts(float lo)
+            {
+                Size(ref sKey, ne); Size(ref sVal, ne);
+                sn = 0;
+                for (int e = 0; e < ne; e++)
+                {
+                    int a2 = eLo[e], b2 = eHi[e];
+                    float len = (P[a2] - P[b2]).magnitude;
+                    if (len < lo && !boundary[a2] && !boundary[b2]) { sKey[sn] = len; sVal[sn] = e; sn++; }
+                }
+            }
+
+            // Order the short edges by length. Equal lengths keep whatever order List.Sort leaves
+            // them in, and that order decides which of two equally short edges collapses first, so
+            // the sort below repeats List.Sort's own steps (introsort, median of three, insertion
+            // sort under 17 items) on the two arrays and is checked against List.Sort itself once
+            // (SortMatches). If that check fails, or a sweep runs out of recursion depth, the
+            // framework sort does the work instead.
+            void SortShorts(float lo)
+            {
+                if (sn < 2) return;
+                if (SortMatches() && IntroSort(0, sn - 1, 2 * FloorLog2(sn))) return;
+                FillShorts(lo);
+                List<KeyValuePair<float, int>> l = new List<KeyValuePair<float, int>>();
+                for (int i = 0; i < sn; i++) l.Add(new KeyValuePair<float, int>(sKey[i], sVal[i]));
+                l.Sort(CmpLen);
+                for (int i = 0; i < sn; i++) { sKey[i] = l[i].Key; sVal[i] = l[i].Value; }
+            }
+
+            static int FloorLog2(int n) { int r = 0; while (n > 1) { r++; n >>= 1; } return r; }
+
+            bool IntroSort(int lo, int hi, int depth)
+            {
+                while (hi > lo)
+                {
+                    int size = hi - lo + 1;
+                    if (size <= 16)
+                    {
+                        if (size == 2) { SwapIfGreater(lo, hi); return true; }
+                        if (size == 3) { SwapIfGreater(lo, hi - 1); SwapIfGreater(lo, hi); SwapIfGreater(hi - 1, hi); return true; }
+                        for (int i = lo; i < hi; i++)
+                        {
+                            int j = i; float tk = sKey[i + 1]; int tv = sVal[i + 1];
+                            while (j >= lo && tk < sKey[j]) { sKey[j + 1] = sKey[j]; sVal[j + 1] = sVal[j]; j--; }
+                            sKey[j + 1] = tk; sVal[j + 1] = tv;
+                        }
+                        return true;
+                    }
+                    if (depth == 0) return false;
+                    depth--;
+                    int mid = lo + ((hi - lo) / 2);
+                    SwapIfGreater(lo, mid); SwapIfGreater(lo, hi); SwapIfGreater(mid, hi);
+                    float pk = sKey[mid]; int pv = sVal[mid];
+                    Swap(mid, hi - 1);
+                    int left = lo, right = hi - 1;
+                    while (left < right)
+                    {
+                        while (sKey[++left] < pk) { }
+                        while (pk < sKey[--right]) { }
+                        if (left >= right) break;
+                        Swap(left, right);
+                    }
+                    Swap(left, hi - 1);
+                    if (!IntroSort(left + 1, hi, depth)) return false;
+                    hi = left - 1;
+                }
+                return true;
+            }
+            void SwapIfGreater(int a, int b)
+            {
+                if (a != b && sKey[a] > sKey[b]) Swap(a, b);
+            }
+            void Swap(int a, int b)
+            {
+                float k = sKey[a]; sKey[a] = sKey[b]; sKey[b] = k;
+                int v = sVal[a]; sVal[a] = sVal[b]; sVal[b] = v;
+            }
+
+            static int sortState;   // 0 not checked, 1 matches List.Sort, 2 does not
+            static bool SortMatches()
+            {
+                if (sortState != 0) return sortState == 1;
+                bool ok = true;
+                Remesher t = new Remesher();
+                int[] sizes = { 3, 9, 16, 17, 40, 300, 2000, 9000 };
+                for (int si = 0; si < sizes.Length && ok; si++)
+                    for (int pat = 0; pat < 5 && ok; pat++)
+                    {
+                        int n = sizes[si];
+                        t.sKey = new float[n]; t.sVal = new int[n]; t.sn = n;
+                        List<KeyValuePair<float, int>> l = new List<KeyValuePair<float, int>>();
+                        uint r = 12345u + (uint)(n * 7 + pat);
+                        for (int i = 0; i < n; i++)
+                        {
+                            r = r * 1664525u + 1013904223u;
+                            float k;
+                            if (pat == 0) k = (float)((r >> 8) % 7);
+                            else if (pat == 1) k = (float)((r >> 8) % 1000) * 0.001f;
+                            else if (pat == 2) k = (float)(n - i);
+                            else if (pat == 3) k = (float)(i / 3);
+                            else k = (float)((r >> 8) % 100000) * 1e-5f;
+                            t.sKey[i] = k; t.sVal[i] = i;
+                            l.Add(new KeyValuePair<float, int>(k, i));
+                        }
+                        l.Sort(CmpLen);
+                        if (!t.IntroSort(0, n - 1, 2 * FloorLog2(n))) { ok = false; break; }
+                        for (int i = 0; i < n; i++) if (t.sVal[i] != l[i].Value) { ok = false; break; }
+                    }
+                sortState = ok ? 1 : 2;
+                return ok;
+            }
+
+            public int CollapseShort(float lo, float hi, System.Diagnostics.Stopwatch sw, long budget)
+            {
+                int changed = 0;
+                BuildEdges();
+                int n = pn;
+                Size(ref adjStart, n + 1); Size(ref vtStart, n + 1); Size(ref fill, n);
+                Size(ref boundary, n); Size(ref touched, n);
+                System.Array.Clear(adjStart, 0, n + 1); System.Array.Clear(vtStart, 0, n + 1);
+                System.Array.Clear(boundary, 0, n); System.Array.Clear(touched, 0, n);
+                // neighbours of each vertex (CSR), boundary flags
+                for (int e = 0; e < ne; e++)
+                {
+                    int a = eLo[e], b = eHi[e];
+                    adjStart[a + 1]++; adjStart[b + 1]++;
+                    if (eCount[e] < 2) { boundary[a] = true; boundary[b] = true; }
+                }
+                for (int i = 0; i < n; i++) adjStart[i + 1] += adjStart[i];
+                Size(ref adj, adjStart[n]);
+                for (int i = 0; i < n; i++) fill[i] = adjStart[i];
+                for (int e = 0; e < ne; e++)
+                {
+                    int a = eLo[e], b = eHi[e];
+                    adj[fill[a]++] = b; adj[fill[b]++] = a;
+                }
+                // triangles of each vertex (CSR)
+                for (int t = 0; t < tn; t += 3)
+                {
+                    if (T[t] < 0) continue;
+                    vtStart[T[t] + 1]++; vtStart[T[t + 1] + 1]++; vtStart[T[t + 2] + 1]++;
+                }
+                for (int i = 0; i < n; i++) vtStart[i + 1] += vtStart[i];
+                Size(ref vt, vtStart[n]);
+                for (int i = 0; i < n; i++) fill[i] = vtStart[i];
+                for (int t = 0; t < tn; t += 3)
+                {
+                    if (T[t] < 0) continue;
+                    vt[fill[T[t]]++] = t; vt[fill[T[t + 1]]++] = t; vt[fill[T[t + 2]]++] = t;
+                }
+                // shortest edges first: they are the instability we exist to remove, and
+                // collapsing them first frees their neighbourhoods for the next sweep
+                FillShorts(lo);
+                SortShorts(lo);
+                for (int si = 0; si < sn; si++)
+                {
+                    if ((si & 1023) == 0 && sw.ElapsedMilliseconds > budget) break;
+                    int e = sVal[si];
+                    int u = eLo[e], v = eHi[e];
+                    if (touched[u] || touched[v]) continue;
+                    Vector3 mid = (P[u] + P[v]) * 0.5f;
+                    bool ok = true;
+                    for (int j = adjStart[u]; j < adjStart[u + 1] && ok; j++) { int q = adj[j]; if (q != v && (mid - P[q]).magnitude > hi) ok = false; }
+                    for (int j = adjStart[v]; j < adjStart[v + 1] && ok; j++) { int q = adj[j]; if (q != u && (mid - P[q]).magnitude > hi) ok = false; }
+                    if (!ok) continue;
+                    P[u] = mid; W[u] = (W[u] + W[v]) * 0.5f;
+                    for (int j = vtStart[v]; j < vtStart[v + 1]; j++)
+                    {
+                        int t = vt[j];
+                        if (T[t] < 0) continue;
+                        bool hasU = (T[t] == u || T[t + 1] == u || T[t + 2] == u);
+                        if (hasU) { T[t] = -1; continue; }
+                        for (int k = 0; k < 3; k++) if (T[t + k] == v) T[t + k] = u;
+                    }
+                    touched[u] = true; touched[v] = true;
+                    for (int j = adjStart[u]; j < adjStart[u + 1]; j++) touched[adj[j]] = true;
+                    for (int j = adjStart[v]; j < adjStart[v + 1]; j++) touched[adj[j]] = true;
+                    changed++;
+                }
+                CompactTris();
+                return changed;
+            }
+
+            // ---- flip
+            static int Third(int[] T, int t, int u, int v)
+            {
+                for (int e = 0; e < 3; e++) { int x = T[t + e]; if (x != u && x != v) return x; }
+                return -1;
+            }
+            static int Dev(int valence, bool bnd) { int d = valence - (bnd ? 4 : 6); return d < 0 ? -d : d; }
+
+            public void FlipEdges()
+            {
+                BuildEdges();
+                int n = pn;
+                Size(ref val, n); Size(ref boundary, n); Size(ref triTouched, tn / 3 + 1);
+                System.Array.Clear(val, 0, n); System.Array.Clear(boundary, 0, n);
+                System.Array.Clear(triTouched, 0, tn / 3 + 1);
+                for (int e = 0; e < ne; e++)
+                {
+                    int a = eLo[e], b = eHi[e];
+                    val[a]++; val[b]++;
+                    if (eCount[e] < 2) { boundary[a] = true; boundary[b] = true; }
+                }
+                for (int e = 0; e < ne; e++)
+                {
+                    if (eCount[e] != 2) continue;
+                    int h1 = eHead[e], h2 = nextH[h1];
+                    int t1 = h1 - h1 % 3, t2 = h2 - h2 % 3;
+                    if (T[t1] < 0 || T[t2] < 0 || triTouched[t1 / 3] || triTouched[t2 / 3]) continue;
+                    int u = eLo[e], v = eHi[e];
+                    int a = Third(T, t1, u, v), b = Third(T, t2, u, v);
+                    if (a < 0 || b < 0 || a == b) continue;
+                    if (FindEdge(a, b) >= 0) continue;
+                    if (val[u] <= 3 || val[v] <= 3) continue;
+                    int before = Dev(val[u], boundary[u]) + Dev(val[v], boundary[v]) + Dev(val[a], boundary[a]) + Dev(val[b], boundary[b]);
+                    int after = Dev(val[u] - 1, boundary[u]) + Dev(val[v] - 1, boundary[v]) + Dev(val[a] + 1, boundary[a]) + Dev(val[b] + 1, boundary[b]);
+                    if (after >= before) continue;
+                    int du = u, dv = v;
+                    bool fwd = false;
+                    for (int k = 0; k < 3 && !fwd; k++)
+                        if (T[t1 + k] == u && T[t1 + (k + 1) % 3] == v) fwd = true;
+                    if (!fwd) { du = v; dv = u; }
+                    // t1=(du,dv,a), t2=(dv,du,b)  ->  (du,b,a) and (dv,a,b)
+                    T[t1] = du; T[t1 + 1] = b; T[t1 + 2] = a;
+                    T[t2] = dv; T[t2 + 1] = a; T[t2 + 2] = b;
+                    val[du]--; val[dv]--; val[a]++; val[b]++;
+                    triTouched[t1 / 3] = true; triTouched[t2 / 3] = true;
+                }
+            }
+
+            // ---- relax towards the neighbour centroid, then back onto the source surface
+            public void SmoothProject(TriGrid grid)
+            {
+                BuildEdges();
+                int n = pn;
+                Size(ref boundary, n); Size(ref cen, n); Size(ref cnt, n);
+                System.Array.Clear(boundary, 0, n); System.Array.Clear(cen, 0, n); System.Array.Clear(cnt, 0, n);
+                for (int e = 0; e < ne; e++)
+                {
+                    int a = eLo[e], b = eHi[e];
+                    cen[a] += P[b]; cnt[a]++; cen[b] += P[a]; cnt[b]++;
+                    if (eCount[e] < 2) { boundary[a] = true; boundary[b] = true; }
+                }
+                for (int i = 0; i < n; i++)
+                {
+                    if (boundary[i] || cnt[i] < 3) continue;
+                    Vector3 target = P[i] + (cen[i] / cnt[i] - P[i]) * 0.5f;
+                    int bt; Vector3 cp, bar;
+                    P[i] = grid.Nearest(target, C != null ? C[i] : -1, out bt, out cp, out bar) ? cp : target;
+                }
             }
         }
 
         // ==================== triangle spatial hash ====================
+        // Cells are looked up through an open-addressing table on the packed cell key and
+        // their triangle lists live in one flat array, each list in ascending triangle order.
+        // Queries walk the cells ring by ring in the same order as ever, so ties between
+        // equally near triangles are still settled the same way.
         public class TriGrid
         {
             readonly Vector3[] P; readonly int[] T; readonly float cell;
-            readonly Dictionary<long, List<int>> cells = new Dictionary<long, List<int>>();
-            public TriGrid(Vector3[] p, int[] t, float cellSize)
+            long[] cKey; int[] cSlot; int cMask;        // table: slot holds cell id + 1
+            int[] cStart;                                // cell id -> first entry in cTris (length cells + 1)
+            int[] cTris;                                 // triangle corner indices, grouped by cell
+            int cells;
+            float[] eBox;                                // per entry of cTris: min xyz, max xyz of its triangle (frozen grids only)
+
+            public TriGrid(Vector3[] p, int[] t, float cellSize) : this(p, t, cellSize, false) { }
+
+            // frozen: the caller promises not to move the points after this call, so each
+            // triangle's bounding box is kept next to its cell entry and the queries can reject
+            // far candidates from it (the points are otherwise read live on every query).
+            public TriGrid(Vector3[] p, int[] t, float cellSize, bool frozen)
             {
                 P = p; T = t; cell = Mathf.Max(cellSize, 0.001f);
-                for (int i = 0; i < T.Length; i += 3)
+                int nt = T.Length / 3;
+                int size = 64; while (size < nt * 2) size <<= 1;
+                cKey = new long[size]; cSlot = new int[size]; cMask = size - 1;
+                long[] ids = new long[System.Math.Max(64, nt)];            // key of each cell id
+                int[] pairCell = new int[System.Math.Max(64, nt * 3)];     // (cell id, triangle) in insertion order
+                int[] pairTri = new int[pairCell.Length];
+                int np = 0;
+                for (int i = 0; i + 2 < T.Length; i += 3)
                 {
                     Vector3 a = P[T[i]], b = P[T[i + 1]], c = P[T[i + 2]];
                     Vector3 mn = Vector3.Min(a, Vector3.Min(b, c)), mx = Vector3.Max(a, Vector3.Max(b, c));
@@ -1259,14 +1575,74 @@ namespace SoftBodySuite.Jello
                             for (int z = z0; z <= z1; z++)
                             {
                                 long k = CKey(x, y, z);
-                                List<int> l;
-                                if (!cells.TryGetValue(k, out l)) { l = new List<int>(4); cells[k] = l; }
-                                l.Add(i);
+                                int s = Slot(k) ;
+                                int id = cSlot[s] - 1;
+                                if (id < 0)
+                                {
+                                    if (cells == ids.Length) System.Array.Resize(ref ids, cells * 2);
+                                    id = cells++; ids[id] = k; cKey[s] = k; cSlot[s] = id + 1;
+                                    if (cells * 2 > cMask) Rehash(ids);
+                                }
+                                if (np == pairCell.Length)
+                                {
+                                    System.Array.Resize(ref pairCell, np * 2); System.Array.Resize(ref pairTri, np * 2);
+                                }
+                                pairCell[np] = id; pairTri[np] = i; np++;
                             }
+                }
+                cStart = new int[cells + 1];
+                for (int q = 0; q < np; q++) cStart[pairCell[q] + 1]++;
+                for (int c = 0; c < cells; c++) cStart[c + 1] += cStart[c];
+                cTris = new int[np];
+                int[] fillAt = new int[cells];
+                for (int c = 0; c < cells; c++) fillAt[c] = cStart[c];
+                for (int q = 0; q < np; q++) cTris[fillAt[pairCell[q]]++] = pairTri[q];
+                if (frozen)
+                {
+                    eBox = new float[np * 6];
+                    for (int j = 0; j < np; j++)
+                    {
+                        int tt = cTris[j];
+                        Vector3 a = P[T[tt]], b = P[T[tt + 1]], c = P[T[tt + 2]];
+                        int o = j * 6;
+                        eBox[o] = Mathf.Min(a.x, Mathf.Min(b.x, c.x)); eBox[o + 1] = Mathf.Min(a.y, Mathf.Min(b.y, c.y)); eBox[o + 2] = Mathf.Min(a.z, Mathf.Min(b.z, c.z));
+                        eBox[o + 3] = Mathf.Max(a.x, Mathf.Max(b.x, c.x)); eBox[o + 4] = Mathf.Max(a.y, Mathf.Max(b.y, c.y)); eBox[o + 5] = Mathf.Max(a.z, Mathf.Max(b.z, c.z));
+                    }
                 }
             }
             static long CKey(int x, int y, int z)
             { return ((long)(x & 0x1FFFFF) << 42) | ((long)(y & 0x1FFFFF) << 21) | (long)(z & 0x1FFFFF); }
+
+            // slot of key k: the one holding it, or the empty one it would go in
+            int Slot(long k)
+            {
+                int s = (int)((ulong)k * 11400714819323198485UL >> 32) & cMask;
+                while (cSlot[s] != 0 && cKey[s] != k) s = (s + 1) & cMask;
+                return s;
+            }
+            void Rehash(long[] ids)
+            {
+                int size = (cMask + 1) * 2;
+                cKey = new long[size]; cSlot = new int[size]; cMask = size - 1;
+                for (int id = 0; id < cells; id++)
+                {
+                    int s = Slot(ids[id]);
+                    cKey[s] = ids[id]; cSlot[s] = id + 1;
+                }
+            }
+            // triangle list of cell (x,y,z): range [from, to) in cTris, empty when there is none
+            bool CellRange(int x, int y, int z, out int from, out int to)
+            {
+                long k = CKey(x, y, z);
+                int s = (int)((ulong)k * 11400714819323198485UL >> 32) & cMask;
+                for (; ; )
+                {
+                    int v = cSlot[s];
+                    if (v == 0) { from = to = 0; return false; }
+                    if (cKey[s] == k) { from = cStart[v - 1]; to = cStart[v]; return true; }
+                    s = (s + 1) & cMask;
+                }
+            }
 
             public Vector3[] triNormals;   // optional, indexed by tri/3; enables the valley gate
             public int[] triPiece;         // optional, indexed by tri/3: the piece of surface it is on
@@ -1289,28 +1665,48 @@ namespace SoftBodySuite.Jello
                 tri = -1; cp = q; bar = new Vector3(1f, 0f, 0f);
                 int triAny = -1; Vector3 cpAny = q;
                 float best = float.MaxValue, bestAny = float.MaxValue;
+                float xl = float.MinValue, xh = float.MaxValue, yl = xl, yh = xh, zl = xl, zh = xh;   // frozen grids: boxes missing this window cannot win
                 int cx = Mathf.FloorToInt(q.x / cell), cy = Mathf.FloorToInt(q.y / cell), cz = Mathf.FloorToInt(q.z / cell);
                 for (int ring = 0; ring <= 24; ring++)
                 {
+                    // the cells whose largest offset is `ring`, in x, y, z order
                     for (int dx = -ring; dx <= ring; dx++)
+                    {
+                        bool fx = dx == -ring || dx == ring;
                         for (int dy = -ring; dy <= ring; dy++)
-                            for (int dz = -ring; dz <= ring; dz++)
+                        {
+                            int step = (fx || dy == -ring || dy == ring) ? 1 : 2 * ring;
+                            for (int dz = -ring; dz <= ring; dz += step)
                             {
-                                int m = Mathf.Max(Mathf.Abs(dx), Mathf.Max(Mathf.Abs(dy), Mathf.Abs(dz)));
-                                if (m != ring) continue;
-                                List<int> l;
-                                if (!cells.TryGetValue(CKey(cx + dx, cy + dy, cz + dz), out l)) continue;
-                                for (int j = 0; j < l.Count; j++)
+                                int from, to;
+                                if (!CellRange(cx + dx, cy + dy, cz + dz, out from, out to)) continue;
+                                for (int j = from; j < to; j++)
                                 {
-                                    int t = l[j];
+                                    int t = cTris[j];
                                     if (!all && triPiece[t / 3] != piece) continue;
+                                    if (eBox != null)
+                                    {
+                                        int o = j * 6;
+                                        if (eBox[o + 3] < xl || eBox[o] > xh || eBox[o + 4] < yl || eBox[o + 1] > yh || eBox[o + 5] < zl || eBox[o + 2] > zh) continue;
+                                    }
+                                    else
+                                    {
+                                        float bx = BoxD2(q, t);
+                                        if (bx > bestAny * PruneRel + PruneAbs && bx > best * PruneRel + PruneAbs) continue;
+                                    }
                                     Vector3 c2 = ClosestPointTriangle(q, P[T[t]], P[T[t + 1]], P[T[t + 2]]);
                                     float d = (q - c2).sqrMagnitude;
                                     if (d < bestAny) { bestAny = d; triAny = t; cpAny = c2; }
                                     if (d < best && Vector3.Dot(nq, triNormals[t / 3]) >= tau)
-                                    { best = d; tri = t; cp = c2; }
+                                    {
+                                        best = d; tri = t; cp = c2;
+                                        float lim = Lim(best);
+                                        xl = q.x - lim; xh = q.x + lim; yl = q.y - lim; yh = q.y + lim; zl = q.z - lim; zh = q.z + lim;
+                                    }
                                 }
                             }
+                        }
+                    }
                     // stop only once the GATED best is provably nearest: stopping on the
                     // ungated best would end the scan before a same-side triangle is found
                     if (tri >= 0 && best <= (ring * cell) * (ring * cell)) break;
@@ -1335,29 +1731,57 @@ namespace SoftBodySuite.Jello
                 int triAny = -1; Vector3 cpAny = q;
                 float best = float.MaxValue, bestAny = float.MaxValue;
                 float maxD2 = maxDist * maxDist;
+                float limMax = Lim(maxD2), lim0 = limMax;
+                float xl = q.x - lim0, xh = q.x + lim0, yl = q.y - lim0, yh = q.y + lim0, zl = q.z - lim0, zh = q.z + lim0;
                 int maxRing = Mathf.Clamp(Mathf.CeilToInt(maxDist / cell) + 1, 1, 24);
                 int cx = Mathf.FloorToInt(q.x / cell), cy = Mathf.FloorToInt(q.y / cell), cz = Mathf.FloorToInt(q.z / cell);
                 for (int ring = 0; ring <= maxRing; ring++)
                 {
                     for (int dx = -ring; dx <= ring; dx++)
+                    {
+                        bool fx = dx == -ring || dx == ring;
                         for (int dy = -ring; dy <= ring; dy++)
-                            for (int dz = -ring; dz <= ring; dz++)
+                        {
+                            int step = (fx || dy == -ring || dy == ring) ? 1 : 2 * ring;
+                            for (int dz = -ring; dz <= ring; dz += step)
                             {
-                                int m = Mathf.Max(Mathf.Abs(dx), Mathf.Max(Mathf.Abs(dy), Mathf.Abs(dz)));
-                                if (m != ring) continue;
-                                List<int> l;
-                                if (!cells.TryGetValue(CKey(cx + dx, cy + dy, cz + dz), out l)) continue;
-                                for (int j = 0; j < l.Count; j++)
+                                int from, to;
+                                if (!CellRange(cx + dx, cy + dy, cz + dz, out from, out to)) continue;
+                                for (int j = from; j < to; j++)
                                 {
-                                    int t = l[j];
+                                    int t = cTris[j];
+                                    if (eBox != null)
+                                    {
+                                        int o = j * 6;
+                                        if (eBox[o + 3] < xl || eBox[o] > xh || eBox[o + 4] < yl || eBox[o + 1] > yh || eBox[o + 5] < zl || eBox[o + 2] > zh) continue;
+                                    }
+                                    else
+                                    {
+                                        float bx = BoxD2(q, t);
+                                        if (bx > bestAny * PruneRel + PruneAbs && (!gate || bx > best * PruneRel + PruneAbs)) continue;
+                                    }
                                     Vector3 c2 = ClosestPointTriangle(q, P[T[t]], P[T[t + 1]], P[T[t + 2]]);
                                     float d = (q - c2).sqrMagnitude;
                                     if (d > maxD2) continue;   // beyond range: caller rejects anyway
-                                    if (d < bestAny) { bestAny = d; triAny = t; cpAny = c2; }
+                                    if (d < bestAny)
+                                    {
+                                        bestAny = d; triAny = t; cpAny = c2;
+                                        if (!gate)
+                                        {
+                                            float lim = Mathf.Min(limMax, Lim(bestAny));
+                                            xl = q.x - lim; xh = q.x + lim; yl = q.y - lim; yh = q.y + lim; zl = q.z - lim; zh = q.z + lim;
+                                        }
+                                    }
                                     if (gate && d < best && Vector3.Dot(nq, triNormals[t / 3]) >= tau)
-                                    { best = d; tri = t; cp = c2; }
+                                    {
+                                        best = d; tri = t; cp = c2;
+                                        float lim = Mathf.Min(limMax, Lim(best));
+                                        xl = q.x - lim; xh = q.x + lim; yl = q.y - lim; yh = q.y + lim; zl = q.z - lim; zh = q.z + lim;
+                                    }
                                 }
                             }
+                        }
+                    }
                     if (tri >= 0 && best <= (ring * cell) * (ring * cell)) break;
                     if (!gate && triAny >= 0 && bestAny <= (ring * cell) * (ring * cell)) break;
                 }
@@ -1377,21 +1801,42 @@ namespace SoftBodySuite.Jello
             {
                 tri = -1; cp = q; bar = new Vector3(1f, 0f, 0f);
                 float best = float.MaxValue;
+                float xl = float.MinValue, xh = float.MaxValue, yl = xl, yh = xh, zl = xl, zh = xh;   // frozen grids: boxes missing this window cannot win
                 bool all = piece < 0 || triPiece == null;
                 int cx = Mathf.FloorToInt(q.x / cell), cy = Mathf.FloorToInt(q.y / cell), cz = Mathf.FloorToInt(q.z / cell);
                 for (int ring = 0; ring <= 24; ring++)
                 {
                     for (int dx = -ring; dx <= ring; dx++)
+                    {
+                        bool fx = dx == -ring || dx == ring;
                         for (int dy = -ring; dy <= ring; dy++)
-                            for (int dz = -ring; dz <= ring; dz++)
+                        {
+                            int step = (fx || dy == -ring || dy == ring) ? 1 : 2 * ring;
+                            for (int dz = -ring; dz <= ring; dz += step)
                             {
-                                int m = Mathf.Max(Mathf.Abs(dx), Mathf.Max(Mathf.Abs(dy), Mathf.Abs(dz)));
-                                if (m != ring) continue;
-                                List<int> l;
-                                if (!cells.TryGetValue(CKey(cx + dx, cy + dy, cz + dz), out l)) continue;
-                                for (int j = 0; j < l.Count; j++)
-                                    if (all || triPiece[l[j] / 3] == piece) Test(q, l[j], ref tri, ref cp, ref best);
+                                int from, to;
+                                if (!CellRange(cx + dx, cy + dy, cz + dz, out from, out to)) continue;
+                                for (int j = from; j < to; j++)
+                                {
+                                    int t = cTris[j];
+                                    if (!all && triPiece[t / 3] != piece) continue;
+                                    if (eBox != null)
+                                    {
+                                        int o = j * 6;
+                                        if (eBox[o + 3] < xl || eBox[o] > xh || eBox[o + 4] < yl || eBox[o + 1] > yh || eBox[o + 5] < zl || eBox[o + 2] > zh) continue;
+                                    }
+                                    else if (BoxD2(q, t) > best * PruneRel + PruneAbs) continue;
+                                    float was = best;
+                                    Test(q, t, ref tri, ref cp, ref best);
+                                    if (best != was)
+                                    {
+                                        float lim = Lim(best);
+                                        xl = q.x - lim; xh = q.x + lim; yl = q.y - lim; yh = q.y + lim; zl = q.z - lim; zh = q.z + lim;
+                                    }
+                                }
                             }
+                        }
+                    }
                     if (tri >= 0 && best <= (ring * cell) * (ring * cell)) break;
                 }
                 if (tri < 0) return false;   // nothing within 24 rings: caller handles it
@@ -1404,6 +1849,34 @@ namespace SoftBodySuite.Jello
                 float d = (q - c2).sqrMagnitude;
                 if (d < best) { best = d; tri = t; cp = c2; }
             }
+
+            // Squared distance from q to the bounding box of triangle t. A candidate whose box is
+            // clearly farther than the current best cannot beat it, so it is skipped without
+            // the exact closest-point test. The margin (1% plus 0.1 mm squared) is far above
+            // the rounding of the exact test, so nothing the exact test would have taken is ever
+            // skipped. Read from the live arrays: callers may move the points under the grid.
+            float BoxD2(Vector3 q, int t)
+            {
+                Vector3 a = P[T[t]], b = P[T[t + 1]], c = P[T[t + 2]];
+                float d, s = 0f;
+                float lo = a.x < b.x ? a.x : b.x; if (c.x < lo) lo = c.x;
+                if (q.x < lo) { d = lo - q.x; s += d * d; }
+                else { float hi = a.x > b.x ? a.x : b.x; if (c.x > hi) hi = c.x; if (q.x > hi) { d = q.x - hi; s += d * d; } }
+                lo = a.y < b.y ? a.y : b.y; if (c.y < lo) lo = c.y;
+                if (q.y < lo) { d = lo - q.y; s += d * d; }
+                else { float hi = a.y > b.y ? a.y : b.y; if (c.y > hi) hi = c.y; if (q.y > hi) { d = q.y - hi; s += d * d; } }
+                lo = a.z < b.z ? a.z : b.z; if (c.z < lo) lo = c.z;
+                if (q.z < lo) { d = lo - q.z; s += d * d; }
+                else { float hi = a.z > b.z ? a.z : b.z; if (c.z > hi) hi = c.z; if (q.z > hi) { d = q.z - hi; s += d * d; } }
+                return s;
+            }
+            // Half-width of the window around the query that anything still able to win must touch,
+            // for a current best squared distance (the same margin as above, as a distance).
+            static float Lim(float bestD2)
+            {
+                return bestD2 >= 1e30f ? float.MaxValue : Mathf.Sqrt(bestD2 * PruneRel + PruneAbs);
+            }
+            const float PruneRel = 1.01f, PruneAbs = 1e-8f;
 
             static Vector3 Bary(Vector3 p, Vector3 a, Vector3 b, Vector3 c)
             {

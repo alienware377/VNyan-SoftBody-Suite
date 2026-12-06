@@ -236,12 +236,11 @@ namespace SoftBodySuite.Jello
         int lastFleshCand;   // set by FleshBoneGate: groups that had a flesh bone at all
         // bind-generation search structures: a current-pose grid (rest-space search mis-bound
         // verts and froze pose error into the fit)
-        RemeshCage.TriGrid bindGrid;
+        BindGrid bindGrid;
         Vector3[] bindPts;             // positions the grid indexes (refreshed in place per bind call)
         int[] bindTris;                // triangle array the grid's results index into
         // skin guard: a grid over the clean body render mesh, rebuilt when a garment binds
         // more than 2 s after the last build (the pose has moved by then)
-        RemeshCage.TriGrid guardGrid; Vector3[] guardPts; int[] guardTris; float guardGridT = -999f;
         Vector3[] guardFin;            // this frame's finished body (what is on screen), or null
         bool guardPassThrough;         // ...and it is our own output, bit for bit (field pass-through)
         const float GUARD_WELD = 0.001f;    // garment verts closer than this share ONE guard group (seam slivers)
@@ -1026,9 +1025,12 @@ namespace SoftBodySuite.Jello
                     folParked.RemoveAt(i); folQueue.Add(pr); back = true;
                 }
                 // the search grid was binned at generation start; rebuild it for the newcomers
-                if (back) { bindGrid = null; bindPts = null; bindTris = null; }
+                if (back) ResetBindGrid();
             }
-            if (folQueue.Count > 0) BindNextFollower(range, whole);   // one mesh per frame spreads the cost
+            // one garment at a time: the bind in flight finishes first, and the frame that finishes
+            // one does not start the next
+            if (BindPoll() || bindJob != null) { }
+            else if (folQueue.Count > 0) BindNextFollower(range, whole);
             else if (folFailed.Count > 0)
             {
                 // binding is pose-dependent: meshes that failed coverage retry every few
@@ -1049,7 +1051,7 @@ namespace SoftBodySuite.Jello
                     // rebuild the search grid: its cell binning froze at generation start,
                     // and the whole point of the retry is that the pose has moved since:
                     // stale cells either find nothing or mis-bind to the wrong body patch
-                    if (folQueue.Count > 0) { bindGrid = null; bindPts = null; bindTris = null; }
+                    if (folQueue.Count > 0) ResetBindGrid();
                 }
             }
         }
@@ -1106,605 +1108,15 @@ namespace SoftBodySuite.Jello
             if (r != null && !folParked.Contains(r)) folParked.Add(r);
         }
 
-        Vector3 bindMin, bindMax;
         Vector3 folLastOffset;
         float folLastFloat = -1f;
         // was 0.5 m. Loose or puffy garments sit further off the body than that.
         public const float FOLLOW_RANGE_MAX = 1.5f;
 
-        void ComputeBindBounds()
-        {
-            bindMin = bindPts[0]; bindMax = bindPts[0];
-            for (int i = 1; i < bindPts.Length; i++)
-            { bindMin = Vector3.Min(bindMin, bindPts[i]); bindMax = Vector3.Max(bindMax, bindPts[i]); }
-        }
-
-        // Build (once per follower generation) a search grid over the current-pose clean
-        // surface: rest-space search mis-bound verts and froze pose error into the fit.
-        // bindPts stays live: cage mode points at cage.simBaked; whole mode is refreshed
-        // in place per bind call (cell membership drifts a vert-cm, well under a cell).
+        // the body without this stage's own jiggle (and without the stage before's)
         Vector3 UpDispAt(int i)
         {
             return (upDisp != null && i < upDisp.Length) ? upDisp[i] : Vector3.zero;
-        }
-
-        bool EnsureBindGrid(bool whole)
-        {
-            if (bindGrid != null)
-            {
-                if (whole && bindPts != null && bakedVerts != null && bindPts.Length == bakedVerts.Length)
-                    for (int i = 0; i < bindPts.Length; i++) bindPts[i] = bakedVerts[i] - disp[i] - UpDispAt(i);
-                ComputeBindBounds();
-                return true;
-            }
-            if (whole)
-            {
-                if (display == null || bakedVerts == null || bakedNormals == null) return false;
-                int n = bakedVerts.Length;
-                bindPts = new Vector3[n];
-                for (int i = 0; i < n; i++) bindPts[i] = bakedVerts[i] - disp[i] - UpDispAt(i);
-                bindTris = display.triangles;
-            }
-            else
-            {
-                if (cage == null || cage.simBaked == null || cage.SimVertCount < 1 ||
-                    (cage.simBaked[0] == Vector3.zero && cage.simBaked[cage.SimVertCount - 1] == Vector3.zero))
-                    return false;   // freshly built cage hasn't interpolated yet: wait one tick
-                // stays live either way: both arrays are rewritten every frame
-                bindPts = (cageClean != null && cageClean.Length == cage.SimVertCount &&
-                           cageClean[0] != Vector3.zero) ? cageClean : cage.simBaked;
-                bindTris = cage.simTris;
-            }
-            int nt = bindTris.Length / 3;
-            Vector3[] tn = new Vector3[nt];
-            Vector3[] nsrc = whole ? bakedNormals : cage.simNormals;
-            for (int t = 0; t < nt; t++)
-            {
-                Vector3 s = nsrc[bindTris[t * 3]] + nsrc[bindTris[t * 3 + 1]] + nsrc[bindTris[t * 3 + 2]];
-                float m = s.magnitude;
-                tn[t] = m > 1e-9f ? s / m : Vector3.up;
-            }
-            bindGrid = new RemeshCage.TriGrid(bindPts, bindTris, 0.02f);
-            bindGrid.triNormals = tn;
-            ComputeBindBounds();
-            return true;
-        }
-
-        // One group's search for BindNextFollower (the body of its loop up to the point where a
-        // group is accepted): why it was or was not bound, its distance and its triangle. Reads
-        // shared data only and writes the group's own slots, so groups can run side by side.
-        // The diagnostic pass never uses it (the plain loop measures rejected groups too).
-        void BindSearchGroup(int gg, Vector3[] pts, List<int> gFirst, List<Vector3> gNormSum, Matrix4x4 toSrc,
-                             Vector3 offSrc, Vector3 lo, Vector3 hi, float range, RemeshCage.TriGrid grid,
-                             bool[] boneOkG, int[] whyG, float[] distG, int[] btG, Vector3[] barG)
-        {
-            distG[gg] = -1f;
-            Vector3 q = toSrc.MultiplyPoint3x4(pts[gFirst[gg]]) - offSrc;
-            if (boneOkG != null && !boneOkG[gg]) { whyG[gg] = FD_BONE; return; }
-            if (q.x < lo.x || q.y < lo.y || q.z < lo.z || q.x > hi.x || q.y > hi.y || q.z > hi.z) { whyG[gg] = FD_FAR; return; }
-            Vector3 ns = gNormSum[gg];
-            Vector3 nq = ns.sqrMagnitude > 1e-6f ? toSrc.MultiplyVector(ns).normalized : Vector3.zero;
-            int bt; Vector3 cp, bar; bool viaGate;
-            if (!grid.NearestGatedWithin(q, nq, 0.35f, range * 1.25f, out bt, out cp, out bar, out viaGate))
-            { whyG[gg] = FD_NOHIT; return; }
-            float dist = (q - cp).magnitude;
-            distG[gg] = dist;
-            if (dist > range) { whyG[gg] = FD_RANGE; return; }
-            whyG[gg] = FD_BOUND;
-            btG[gg] = bt; barG[gg] = bar;
-        }
-
-        // 'follower bind': every 16th group of a garment is searched again the way the plain loop
-        // did it (same grid, same arithmetic) and compared with what the split search stored.
-        // The first 3 binds of a session.
-        static int bindChecks;
-        void BindCheck(string name, int nGlobal, Vector3[] pts, List<int> gFirst, List<Vector3> gNormSum, Matrix4x4 toSrc,
-                       Vector3 offSrc, Vector3 lo, Vector3 hi, float range, bool[] boneOkG, int[] whyG, float[] distG,
-                       int[] btG, Vector3[] barG)
-        {
-            bindChecks++;
-            int n = 0, bad = 0;
-            float largest = 0f;
-            for (int gg = 0; gg < nGlobal; gg += 16)
-            {
-                n++;
-                int why; float dist = -1f; int bt0 = -1; Vector3 bar0 = Vector3.zero;
-                Vector3 q = toSrc.MultiplyPoint3x4(pts[gFirst[gg]]) - offSrc;
-                if (boneOkG != null && !boneOkG[gg]) why = FD_BONE;
-                else if (q.x < lo.x || q.y < lo.y || q.z < lo.z || q.x > hi.x || q.y > hi.y || q.z > hi.z) why = FD_FAR;
-                else
-                {
-                    Vector3 ns = gNormSum[gg];
-                    Vector3 nq = ns.sqrMagnitude > 1e-6f ? toSrc.MultiplyVector(ns).normalized : Vector3.zero;
-                    int bt; Vector3 cp, bar; bool viaGate;
-                    if (!bindGrid.NearestGatedWithin(q, nq, 0.35f, range * 1.25f, out bt, out cp, out bar, out viaGate)) why = FD_NOHIT;
-                    else
-                    {
-                        dist = (q - cp).magnitude;
-                        if (dist > range) why = FD_RANGE;
-                        else { why = FD_BOUND; bt0 = bt; bar0 = bar; }
-                    }
-                }
-                bool same = why == whyG[gg] && dist == distG[gg]
-                    && (why != FD_BOUND || (bt0 == btG[gg] && bar0.x == barG[gg].x && bar0.y == barG[gg].y && bar0.z == barG[gg].z));
-                if (!same)
-                {
-                    bad++;
-                    float gap = Mathf.Abs(dist - distG[gg]);
-                    if (!(gap <= largest)) largest = gap;
-                }
-            }
-            SoftBodySuite.Field.FieldDiag.Check("[SoftBody] pass2 check 'follower bind': " + bad + " of " + n + " differ (largest "
-                + largest.ToString("G6", System.Globalization.CultureInfo.InvariantCulture) + " m)");
-        }
-
-        void BindNextFollower(float range, bool whole)
-        {
-            SkinnedMeshRenderer r = folQueue[folQueue.Count - 1];
-            folQueue.RemoveAt(folQueue.Count - 1);
-            if (r == null || r.sharedMesh == null || go == null) return;
-            // re-check at bind time: another proxy may have claimed/hidden it since queueing
-            if (FollowClaimAlive(r)) return;   // another clothes pass took it
-            if (OtherStudioProxyAlive(r)) { Park(r); return; }
-            if (!r.enabled || !r.gameObject.activeInHierarchy || r.forceRenderingOff) { Park(r); return; }
-            if (!FollowWanted(r.name)) { Park(r); return; }   // switched off in the garment list while it waited
-            long tLap = SoftBodySuite.Field.FieldDiag.Stamp();
-            if (!EnsureBindGrid(whole)) { folQueue.Add(r); return; }
-            SoftBodySuite.Field.FieldDiag.Lap(ref tLap, "m.bind.grid");
-
-            Mesh bk = new Mesh();
-            r.BakeMesh(bk);
-            Vector3[] pts = bk.vertices;
-            Vector3[] nrm = bk.normals;
-            // a scaled garment's bake is already world sized when Unity skins it: position and
-            // rotation only
-            Transform rt = r.transform;
-            SkinCheck rSkin = new SkinCheck();
-            Matrix4x4 toSrc = go.transform.worldToLocalMatrix
-                * (ProxyScale.Scaled(ProxyScale.BakeScale(r, rt.lossyScale, rSkin)) ? ProxyScale.BakeToWorld(rt) : rt.localToWorldMatrix);
-            bool haveN = nrm != null && nrm.Length == pts.Length;
-            // capture-zone offset, avatar axes -> this proxy's local space
-            Vector3 offSrc = Vector3.zero;
-            if (settingsRef != null && avatarRef != null)
-            {
-                ClothFollow cf = settingsRef.cloth.follow;
-                Transform at = avatarRef.transform;
-                Vector3 w = at.right * cf.offsetX + at.up * cf.offsetY + at.forward * cf.offsetZ;
-                offSrc = go.transform.InverseTransformVector(w);
-            }
-
-            // ---- weld duplicate render verts (UV/normal seams) into groups ----
-            Dictionary<long, int> cellMap = new Dictionary<long, int>();
-            int[] gOfGlobal = new int[pts.Length];
-            List<int> gFirst = new List<int>();
-            List<Vector3> gNormSum = new List<Vector3>();
-            for (int i = 0; i < pts.Length; i++)
-            {
-                Vector3 p = pts[i];
-                long key = (((long)Mathf.RoundToInt(p.x * 20000f) & 0x1FFFFF) << 42)
-                         | (((long)Mathf.RoundToInt(p.y * 20000f) & 0x1FFFFF) << 21)
-                         | ((long)Mathf.RoundToInt(p.z * 20000f) & 0x1FFFFF);
-                int gg;
-                if (!cellMap.TryGetValue(key, out gg))
-                { gg = gFirst.Count; cellMap[key] = gg; gFirst.Add(i); gNormSum.Add(Vector3.zero); }
-                gOfGlobal[i] = gg;
-                if (haveN) gNormSum[gg] += nrm[i];
-            }
-
-            SoftBodySuite.Field.FieldDiag.Lap(ref tLap, "m.bind.bake");
-            // ---- bind each group once (shared by all its duplicates, so seams do not tear) ----
-            // AABB prefilter keeps far meshes (hair etc.) nearly free. Double-sided cloth:
-            // opposing duplicate normals cancel, which leaves an ungated (but range-limited) fallback.
-            Vector3 lo = bindMin - Vector3.one * range, hi = bindMax + Vector3.one * range;
-            int nGlobal = gFirst.Count;
-            int[] localOf = new int[nGlobal];
-            for (int i = 0; i < nGlobal; i++) localOf[i] = -1;
-            List<int> rep = new List<int>(), A = new List<int>(), B = new List<int>(), C = new List<int>();
-            List<float> WA = new List<float>(), WB = new List<float>(), WC = new List<float>(), FF = new List<float>();
-            // ---- bone filter: only garment verts weighted to the region's bones may bind ----
-            // The bones come straight from Squish Studio's vertex-group picker (mirrored per
-            // region as srcBones), so selecting the region's bones there selects them here.
-            bool[] boneOkG = null;
-            if (settingsRef != null && settingsRef.cloth.follow.boneFilter && cfg != null && cfg.regions != null)
-            {
-                HashSet<string> names = new HashSet<string>();
-                for (int ri = 0; ri < cfg.regions.Count; ri++)
-                {
-                    SquishRegion rg = cfg.regions[ri].jello;
-                    if (rg == null || !rg.enabled || rg.srcBones == null) continue;
-                    for (int bi = 0; bi < rg.srcBones.Count; bi++)
-                        if (!string.IsNullOrEmpty(rg.srcBones[bi])) names.Add(rg.srcBones[bi]);
-                }
-                if (names.Count > 0 && r.sharedMesh != null && r.bones != null)
-                {
-                    Transform[] gb = r.bones;
-                    bool[] pick = new bool[gb.Length];
-                    // ...and by position. A garment that ships its own skeleton names its bones
-                    // its own way: one leg harness is skinned to "Right Leg" / "Left
-                    // Leg" while the thighs region is "Thigh_R" / "Thigh_L", so every one of its
-                    // 1875 groups failed the filter and it never followed. A garment bone that
-                    // sits on a region bone (within 2 cm) is that bone; its children count too.
-                    List<Vector3> regPos = RegionBonePositions(names);
-                    int byPos = 0;
-                    for (int b0 = 0; b0 < gb.Length; b0++)
-                    {
-                        Transform t0 = gb[b0];
-                        if (t0 == null) continue;
-                        if (names.Contains(t0.name)) { pick[b0] = true; continue; }
-                        bool hit = false;
-                        for (Transform pp = t0.parent; pp != null && !hit; pp = pp.parent)   // children of picked bones count too
-                            if (names.Contains(pp.name)) hit = true;
-                        for (Transform pp = t0; pp != null && !hit && regPos.Count > 0; pp = pp.parent)
-                            if (OnRegionBone(pp.position, regPos)) { hit = true; byPos++; }
-                        pick[b0] = hit;
-                    }
-                    if (followDiag)
-                    {
-                        // which garment bones matched, and for the most-used bone where the
-                        // nearest region bone is, so a miss can be read straight off the log
-                        System.Text.StringBuilder sbm = new System.Text.StringBuilder();
-                        for (int b0 = 0; b0 < gb.Length; b0++)
-                            if (pick[b0] && gb[b0] != null && !names.Contains(gb[b0].name)) sbm.Append(gb[b0].name).Append(", ");
-                        BoneWeight[] gw0 = r.sharedMesh.boneWeights;
-                        int[] use = new int[gb.Length];
-                        if (gw0 != null) for (int i = 0; i < gw0.Length; i++) if (gw0[i].boneIndex0 < use.Length) use[gw0[i].boneIndex0]++;
-                        int top = -1; for (int b0 = 0; b0 < use.Length; b0++) if (top < 0 || use[b0] > use[top]) top = b0;
-                        string near = "-";
-                        if (top >= 0 && gb[top] != null)
-                        {
-                            float bd = float.MaxValue; string bn = "?";
-                            Transform[] bb = smr != null ? smr.bones : null;
-                            if (bb != null) for (int i = 0; i < bb.Length; i++)
-                                if (bb[i] != null && names.Contains(bb[i].name))
-                                { float d = (bb[i].position - gb[top].position).magnitude; if (d < bd) { bd = d; bn = bb[i].name; } }
-                            string chain = ""; int hops = 0;
-                            for (Transform pp = gb[top].parent; pp != null && hops < 6; pp = pp.parent, hops++) chain += pp.name + " < ";
-                            near = "'" + gb[top].name + "' nearest region bone '" + bn + "' at " + (bd * 1000f).ToString("0") + "mm, parents: " + chain;
-                        }
-                        Debug.Log("[FollowDiag] '" + r.name + "' bone filter: region bones [" + string.Join(", ", new List<string>(names).ToArray())
-                            + "], picked (by name, a picked parent, or position): [" + sbm.ToString() + "], most-used " + near);
-                    }
-                    BoneWeight[] gw = r.sharedMesh.boneWeights;
-                    if (gw != null && gw.Length == pts.Length)
-                    {
-                        boneOkG = new bool[nGlobal];
-                        for (int i = 0; i < gw.Length; i++)
-                        {
-                            BoneWeight w4 = gw[i];
-                            bool ok = (w4.weight0 > 0.05f && w4.boneIndex0 < pick.Length && pick[w4.boneIndex0])
-                                   || (w4.weight1 > 0.05f && w4.boneIndex1 < pick.Length && pick[w4.boneIndex1])
-                                   || (w4.weight2 > 0.05f && w4.boneIndex2 < pick.Length && pick[w4.boneIndex2])
-                                   || (w4.weight3 > 0.05f && w4.boneIndex3 < pick.Length && pick[w4.boneIndex3]);
-                            if (ok) boneOkG[gOfGlobal[i]] = true;   // any member qualifies the group
-                        }
-                    }
-                }
-            }
-
-            if (boneOkG != null)
-            {
-                int okN = 0;
-                for (int gg = 0; gg < nGlobal; gg++) if (boneOkG[gg]) okN++;
-                if (okN < 8)
-                {
-                    int added = FleshBoneGate(r, pts, toSrc, gOfGlobal, gFirst, boneOkG);
-                    if (followDiag || added > 0)
-                        Debug.Log("[FollowDiag] '" + r.name + "': the region bones skin none of it by name ("
-                            + okN + " groups); flesh fallback let " + added + " groups through (their bone moves the painted"
-                            + " flesh AND the skin under them is painted)");
-                }
-            }
-
-            SoftBodySuite.Field.FieldDiag.Lap(ref tLap, "m.bind.bones");
-            // Diagnose each garment ONCE. Failed binds retry every 5 s, and doing a body
-            // search for every rejected vert on every retry froze VNyan (hair alone is
-            // 12.5k groups). The first report says everything the retries would.
-            bool diagThis = followDiag && diagReported.Add(r.name);
-            int[] whyG = new int[nGlobal];      // FD_* reason this group did or did not bind
-            float[] distG = new float[nGlobal]; // distance to the nearest body surface (diagnostic, -1 unknown)
-            // The search for each group is independent of the others (it only reads the grid and
-            // the garment), so it runs split over the loop pool into per-group results, and the
-            // lists are then built in group order exactly as the plain loop below builds them.
-            // The diagnostic pass keeps the plain loop (it searches further for rejected groups).
-            long tBind = SoftBodySuite.Field.FieldDiag.Stamp();
-            if (!diagThis)
-            {
-                int[] btG = new int[nGlobal];
-                Vector3[] barG = new Vector3[nGlobal];
-                Matrix4x4 toSrcP = toSrc;
-                Vector3 offSrcP = offSrc, loP = lo, hiP = hi;
-                float rangeP = range;
-                RemeshCage.TriGrid gridP = bindGrid;
-                SoftBodySuite.Field.ParallelLoop.For(nGlobal, 512, delegate (int g0, int g1)
-                {
-                    for (int gg = g0; gg < g1; gg++)
-                        BindSearchGroup(gg, pts, gFirst, gNormSum, toSrcP, offSrcP, loP, hiP, rangeP, gridP, boneOkG, whyG, distG, btG, barG);
-                });
-                if (bindChecks < 3) BindCheck(r.name, nGlobal, pts, gFirst, gNormSum, toSrc, offSrc, lo, hi, range, boneOkG, whyG, distG, btG, barG);
-                for (int gg = 0; gg < nGlobal; gg++)
-                {
-                    if (whyG[gg] != FD_BOUND) continue;
-                    int bt = btG[gg]; Vector3 bar = barG[gg];
-                    float u = Mathf.Clamp01((distG[gg] - range * 0.5f) / (range * 0.5f));
-                    float fall = 1f - u * u * (3f - 2f * u);   // 1 inside half-range, smooth to 0 at range
-                    localOf[gg] = rep.Count;
-                    rep.Add(gFirst[gg]);
-                    A.Add(bindTris[bt]); B.Add(bindTris[bt + 1]); C.Add(bindTris[bt + 2]);
-                    WA.Add(bar.x); WB.Add(bar.y); WC.Add(bar.z); FF.Add(fall);
-                }
-            }
-            else
-            {
-                for (int gg = 0; gg < nGlobal; gg++)
-                {
-                    distG[gg] = -1f;
-                    Vector3 qd = toSrc.MultiplyPoint3x4(pts[gFirst[gg]]) - offSrc;
-                    if (boneOkG != null && !boneOkG[gg]) { whyG[gg] = FD_BONE; if (diagThis) distG[gg] = DiagDist(qd); continue; }
-                    Vector3 q = qd;
-                    if (q.x < lo.x || q.y < lo.y || q.z < lo.z || q.x > hi.x || q.y > hi.y || q.z > hi.z) { whyG[gg] = FD_FAR; continue; }
-                    Vector3 ns = gNormSum[gg];
-                    Vector3 nq = ns.sqrMagnitude > 1e-6f ? toSrc.MultiplyVector(ns).normalized : Vector3.zero;
-                    int bt; Vector3 cp, bar; bool viaGate;
-                    if (!bindGrid.NearestGatedWithin(q, nq, 0.35f, range * 1.25f, out bt, out cp, out bar, out viaGate))
-                    { whyG[gg] = FD_NOHIT; if (diagThis) distG[gg] = DiagDist(q); continue; }
-                    float dist = (q - cp).magnitude;
-                    distG[gg] = dist;
-                    if (dist > range) { whyG[gg] = FD_RANGE; continue; }
-                    whyG[gg] = FD_BOUND;
-                    float u = Mathf.Clamp01((dist - range * 0.5f) / (range * 0.5f));
-                    float fall = 1f - u * u * (3f - 2f * u);   // 1 inside half-range, smooth to 0 at range
-                    localOf[gg] = rep.Count;
-                    rep.Add(gFirst[gg]);
-                    A.Add(bindTris[bt]); B.Add(bindTris[bt + 1]); C.Add(bindTris[bt + 2]);
-                    WA.Add(bar.x); WB.Add(bar.y); WC.Add(bar.z); FF.Add(fall);
-                }
-            }
-            SoftBodySuite.Field.FieldDiag.MarkSince("m.bind.search", tBind);
-            tLap = SoftBodySuite.Field.FieldDiag.Stamp();
-            if (rep.Count < 8)
-            {
-                if (diagThis) FollowDiagBind(r, pts, gOfGlobal, gFirst, whyG, distG, null, range, whole, offSrc, null);
-                // Not one group passed the bone filter, flesh fallback included (hair, face,
-                // shoes): no pose can change that, only a new paint or region bones, and those
-                // start a new follower generation anyway. Retrying such meshes every 5 s re-baked
-                // ~15 of them (11k-group twin-tails among them) one per frame: a stutter burst.
-                // (Pose can matter for the flesh fallback, so a mesh only counts as dead when
-                // not one of its verts has a flesh bone at all; dead ones still retry once a
-                // minute, and at once after a paint or region-bone rebuild.)
-                bool boneDead = false;
-                if (boneOkG != null && lastFleshCand == 0)
-                {
-                    boneDead = true;
-                    for (int gg = 0; gg < boneOkG.Length; gg++) if (boneOkG[gg]) { boneDead = false; break; }
-                }
-                Object.Destroy(bk);
-                if (boneDead) folDead.Add(r);
-                else
-                {
-                    folFailed.Add(r);   // not covered (maybe off-pose): retry later
-                    int miss; folMisses.TryGetValue(r, out miss); miss++;
-                    folMisses[r] = miss;
-                    folNextTry[r] = Time.realtimeSinceStartup + Mathf.Min(5f * (1 << Mathf.Min(miss - 1, 4)), 60f);
-                }
-                return;
-            }
-            int drivenCount = rep.Count;
-
-            // ---- VALLEY-GAP INFILL ----
-            // Where the region has a valley (cleavage), the cloth bridging it often fails to
-            // bind (the walls face away from the bridge). Small/medium unbound islands that
-            // sit between bound areas get fill groups: no binding of their own, and their motion
-            // is diffused from the surrounding bound cloth every frame ("transfer, average
-            // and smooth from nearby"). Large unbound sheets (skirts, straps heading away)
-            // stay untracked by design.
-            List<bool> FILL = new List<bool>();
-            for (int i = 0; i < drivenCount; i++) FILL.Add(false);
-            {
-                List<int>[] adjG = new List<int>[nGlobal];
-                for (int i = 0; i < nGlobal; i++) adjG[i] = new List<int>(6);
-                int[] tris0 = bk.triangles;
-                for (int t = 0; t + 2 < tris0.Length; t += 3)
-                {
-                    int ga = gOfGlobal[tris0[t]], gb = gOfGlobal[tris0[t + 1]], gc = gOfGlobal[tris0[t + 2]];
-                    if (ga != gb && !adjG[ga].Contains(gb)) { adjG[ga].Add(gb); adjG[gb].Add(ga); }
-                    if (gb != gc && !adjG[gb].Contains(gc)) { adjG[gb].Add(gc); adjG[gc].Add(gb); }
-                    if (ga != gc && !adjG[ga].Contains(gc)) { adjG[ga].Add(gc); adjG[gc].Add(ga); }
-                }
-                int fillMax = settingsRef != null ? Mathf.Max(0, Mathf.RoundToInt(settingsRef.cloth.follow.fillMax)) : 600;
-                int anchorMin = settingsRef != null ? Mathf.Max(1, Mathf.RoundToInt(settingsRef.cloth.follow.anchorMin)) : 150;
-
-                // size the bound areas first: only components at least `anchorMin` big count
-                // as anchors: a stray bound speck can't legitimise filling around itself
-                int[] drvComp = new int[nGlobal];
-                for (int i = 0; i < nGlobal; i++) drvComp[i] = -1;
-                List<int> drvSize = new List<int>();
-                List<int> stack = new List<int>();
-                for (int s0 = 0; s0 < nGlobal; s0++)
-                {
-                    if (drvComp[s0] >= 0 || localOf[s0] < 0) continue;
-                    int id = drvSize.Count; drvSize.Add(0);
-                    stack.Clear(); stack.Add(s0); drvComp[s0] = id;
-                    while (stack.Count > 0)
-                    {
-                        int g0 = stack[stack.Count - 1]; stack.RemoveAt(stack.Count - 1);
-                        drvSize[id]++;
-                        List<int> nb = adjG[g0];
-                        for (int j = 0; j < nb.Count; j++)
-                            if (localOf[nb[j]] >= 0 && drvComp[nb[j]] < 0) { drvComp[nb[j]] = id; stack.Add(nb[j]); }
-                    }
-                }
-
-                bool[] seen = new bool[nGlobal];
-                List<int> comp = new List<int>();
-                for (int s0 = 0; s0 < nGlobal; s0++)
-                {
-                    if (seen[s0] || localOf[s0] >= 0) continue;
-                    comp.Clear(); stack.Clear(); stack.Add(s0); seen[s0] = true;
-                    int anchoredTouch = 0;
-                    while (stack.Count > 0)
-                    {
-                        int g0 = stack[stack.Count - 1]; stack.RemoveAt(stack.Count - 1);
-                        comp.Add(g0);
-                        List<int> nb = adjG[g0];
-                        for (int j = 0; j < nb.Count; j++)
-                        {
-                            int b0 = nb[j];
-                            if (localOf[b0] >= 0)
-                            { if (drvSize[drvComp[b0]] >= anchorMin) anchoredTouch++; continue; }
-                            if (!seen[b0]) { seen[b0] = true; stack.Add(b0); }
-                        }
-                    }
-                    // small/medium island, meaningfully surrounded by large tracked areas
-                    if (fillMax > 0 && comp.Count <= fillMax && anchoredTouch >= 6 && anchoredTouch * 6 >= comp.Count)
-                        for (int j = 0; j < comp.Count; j++)
-                        {
-                            localOf[comp[j]] = rep.Count;
-                            rep.Add(gFirst[comp[j]]);
-                            A.Add(0); B.Add(0); C.Add(0);
-                            WA.Add(0f); WB.Add(0f); WC.Add(0f); FF.Add(0f);
-                            FILL.Add(true);
-                        }
-                }
-            }
-
-            SoftBodySuite.Field.FieldDiag.Lap(ref tLap, "m.bind.fill");
-            Follower f = new Follower();
-            f.smr = r; f.skinCheck = rSkin; f.baked = bk; f.baked.MarkDynamic();
-            f.display = Object.Instantiate(bk); f.display.MarkDynamic();
-            f.display.name = r.name + "_jellofollow";
-            // positions and normals in streams of their own when that uploads faster
-            // (decided once, checked bit for bit, else the legacy setters on a fresh copy)
-            SoftBodySuite.Field.VertexStreams.Garment(bk, ref f.display);
-            int G = rep.Count;
-            f.whole = whole;
-            f.gRep = rep.ToArray(); f.gA = A.ToArray(); f.gB = B.ToArray(); f.gC = C.ToArray();
-            f.gwA = WA.ToArray(); f.gwB = WB.ToArray(); f.gwC = WC.ToArray(); f.gFall = FF.ToArray();
-            f.verts = new Vector3[pts.Length];
-            f.gDisp = new Vector3[G]; f.gDisp2 = new Vector3[G];
-            f.gNrm = new Vector3[G]; f.gProt = new float[G]; f.gDnRaw = new float[G];
-            f.gIsFill = FILL.ToArray();
-            f.hasFill = G > drivenCount;
-            f.fillStart = drivenCount;   // fill groups were appended after every driven one
-            f.nameC = r.name; f.proxyNames = ProxyNames(r.name);
-            for (int gg = 0; gg < nGlobal; gg++)
-                if (localOf[gg] >= 0 && f.gIsFill[localOf[gg]]) whyG[gg] = FD_FILL;
-
-            // Wrap offsets: each group's rest position expressed in its bound tri's local
-            // frame, measured on the clean current-pose surface (bindPts: skinned bra vs
-            // skinned body, same frame, sim removed). Per frame the group rides the tri
-            // absolutely, so sim, blendshapes and skinning divergence are all tracked 1:1.
-            f.gOff = new Vector3[G];
-            f.gOffRest = new Vector3[G];
-            Vector3[] refN = whole ? bakedNormals : cage.simNormals;
-            for (int g2 = 0; g2 < G; g2++)
-            {
-                if (f.gIsFill[g2]) continue;   // fill groups have no binding to measure
-                Vector3 q2 = toSrc.MultiplyPoint3x4(pts[f.gRep[g2]]);
-                Vector3 A3 = bindPts[f.gA[g2]], B3 = bindPts[f.gB[g2]], C3 = bindPts[f.gC[g2]];
-                Vector3 cpB = A3 * f.gwA[g2] + B3 * f.gwB[g2] + C3 * f.gwC[g2];
-                Vector3 e1, e2, n3;
-                TriFrame(A3, B3, C3, out e1, out e2, out n3);
-                // canonicalize the frame: cage-tri winding isn't guaranteed, and the anti-
-                // clip floor must know which way is really out of the body. Same rule
-                // is applied per frame, so offsets stay consistent.
-                if (Vector3.Dot(n3, refN[f.gA[g2]] + refN[f.gB[g2]] + refN[f.gC[g2]]) < 0f) { n3 = -n3; e2 = -e2; }
-                Vector3 d3 = q2 - cpB;
-                f.gOffRest[g2] = d3;
-                f.gOff[g2] = new Vector3(Vector3.Dot(d3, e1), Vector3.Dot(d3, e2), Vector3.Dot(d3, n3));
-            }
-
-            if (followDiag) FollowDiagBind(r, pts, gOfGlobal, gFirst, whyG, distG, f, range, whole, offSrc, bk.triangles, diagThis);
-
-            // members CSR (driven groups only)
-            int[] cnt = new int[G];
-            for (int i = 0; i < pts.Length; i++) { int lg = localOf[gOfGlobal[i]]; if (lg >= 0) cnt[lg]++; }
-            f.gMemStart = new int[G + 1];
-            for (int g2 = 0; g2 < G; g2++) f.gMemStart[g2 + 1] = f.gMemStart[g2] + cnt[g2];
-            f.gMem = new int[f.gMemStart[G]];
-            int[] cur = new int[G];
-            for (int i = 0; i < pts.Length; i++)
-            {
-                int lg = localOf[gOfGlobal[i]];
-                if (lg >= 0) f.gMem[f.gMemStart[lg] + cur[lg]++] = i;
-            }
-
-            // adjacency among driven groups + boundary detection (edge into undriven territory)
-            List<int>[] adj = new List<int>[G];
-            for (int g2 = 0; g2 < G; g2++) adj[g2] = new List<int>(6);
-            bool[] boundary = new bool[G];
-            int[] tris = bk.triangles;
-            for (int t = 0; t + 2 < tris.Length; t += 3)
-            {
-                int la = localOf[gOfGlobal[tris[t]]], lb = localOf[gOfGlobal[tris[t + 1]]], lc = localOf[gOfGlobal[tris[t + 2]]];
-                if (la >= 0 && lb >= 0 && la != lb && !adj[la].Contains(lb)) { adj[la].Add(lb); adj[lb].Add(la); }
-                if (lb >= 0 && lc >= 0 && lb != lc && !adj[lb].Contains(lc)) { adj[lb].Add(lc); adj[lc].Add(lb); }
-                if (la >= 0 && lc >= 0 && la != lc && !adj[la].Contains(lc)) { adj[la].Add(lc); adj[lc].Add(la); }
-                if (la >= 0 && (lb < 0 || lc < 0)) boundary[la] = true;
-                if (lb >= 0 && (la < 0 || lc < 0)) boundary[lb] = true;
-                if (lc >= 0 && (la < 0 || lb < 0)) boundary[lc] = true;
-            }
-            f.gAdj = new int[G][];
-            for (int g2 = 0; g2 < G; g2++) f.gAdj[g2] = adj[g2].ToArray();
-            // the seam and smoothing passes' 1f / n and 0.5f / n, the same expressions they
-            // computed every pass (a group with no neighbours gets +inf, never read)
-            f.gInv1 = new float[G]; f.gInvH = new float[G];
-            for (int g2 = 0; g2 < G; g2++)
-            {
-                int nAdj = f.gAdj[g2].Length;
-                f.gInv1[g2] = 1f / nAdj;
-                f.gInvH[g2] = 0.5f / nAdj;
-            }
-            FindFloatingIslands(f, r.name, OffSkinFlags(f, toSrc, pts));
-            f.allRigid = f.islN > 0;
-            for (int g2 = 0; g2 < f.gRep.Length && f.allRigid; g2++)
-                if (!f.gIsFill[g2] && f.gIsl[g2] < 0) f.allRigid = false;
-            BuildSkinGuard(f, r.name, toSrc, pts, gOfGlobal, gFirst, gNormSum, localOf, tris);
-
-            // seam field: multi-source Dijkstra from the driven-area boundary (mirrors the
-            // main mesh's painted<->unpainted seam machinery, reusing the same sliders)
-            f.gSeam = new float[G];
-            for (int g2 = 0; g2 < G; g2++) f.gSeam[g2] = float.MaxValue;
-            MinHeap heap = new MinHeap(G);
-            for (int g2 = 0; g2 < G; g2++)
-                if (boundary[g2] || (!f.gIsFill[g2] && f.gFall[g2] < 0.5f)) { f.gSeam[g2] = 0f; heap.Push(0f, g2); }
-            while (heap.Count > 0)
-            {
-                float d2; int a2; heap.Pop(out d2, out a2);
-                if (d2 > f.gSeam[a2] || d2 > SEAM_MAXR) continue;
-                Vector3 pa = pts[f.gRep[a2]];
-                int[] nb = f.gAdj[a2];
-                for (int j = 0; j < nb.Length; j++)
-                {
-                    int b2 = nb[j];
-                    float nd = d2 + (pa - pts[f.gRep[b2]]).magnitude;
-                    if (nd < f.gSeam[b2]) { f.gSeam[b2] = nd; if (nd <= SEAM_MAXR) heap.Push(nd, b2); }
-                }
-            }
-            List<int> band = new List<int>();
-            for (int g2 = 0; g2 < G; g2++) if (f.gSeam[g2] <= SEAM_MAXR) band.Add(g2);
-            f.gBand = band.ToArray();
-            float[] gs = f.gSeam;
-            System.Array.Sort(f.gBand, delegate(int x, int y) { return gs[x].CompareTo(gs[y]); });
-            BuildWrapTris(f, drivenCount);
-            SoftBodySuite.Field.FieldDiag.Lap(ref tLap, "m.bind.build");
-            f.go = new GameObject(r.name + "_JelloFollow");
-            f.go.transform.SetParent(r.transform, false);
-            f.go.transform.localPosition = Vector3.zero;
-            f.go.transform.localRotation = Quaternion.identity;
-            f.go.transform.localScale = Vector3.one;
-            ProxyScale.Sync(f.go.transform, ProxyScale.BakeScale(r, rt.lossyScale, rSkin));
-            f.mf = f.go.AddComponent<MeshFilter>(); f.mf.sharedMesh = f.display;
-            f.mr = f.go.AddComponent<MeshRenderer>();
-            f.mr.sharedMaterials = r.sharedMaterials;
-            f.mr.shadowCastingMode = r.shadowCastingMode;
-            f.mr.receiveShadows = r.receiveShadows;
-            ProxyScale.CheckBounds("[Jello]", r, bk.bounds, f.go.transform, rSkin);
-            r.forceRenderingOff = true;
-            followers.Add(f);
-            folMisses.Remove(r); folNextTry.Remove(r);   // the back-off counts misses IN A ROW
-            SoftBodySuite.Field.FieldDiag.Lap(ref tLap, "m.bind.objects");
-            Debug.Log("[Jello] cage follower '" + r.name + "': " + f.gMem.Length + "/" + pts.Length
-                + " verts (" + G + " groups) driven, range " + range.ToString("0.000") + " m");
         }
 
         void UpdateFollowers()
@@ -1730,6 +1142,15 @@ namespace SoftBodySuite.Jello
             if (++p4Tick >= 600) { p4Tick = 0; if (p4Runs < 8) p4Due = true; }
             bool p5Frame = (frameNow % 600) == 43;   // self-check frame of the skin guard's find step
             batchN = 0;
+            // groups in the garments big enough to go wide: where there are any, the small ones
+            // ride along in the same job (see FusedPrep) instead of running alone on this thread
+            int bigG = 0, bigMin = (int)(256 * SoftBodySuite.Field.ParallelLoop.MinScale);
+            for (int fi = followers.Count - 1; fi >= 0; fi--)
+            {
+                int gN = followers[fi].gRep.Length;
+                if (gN >= bigMin) bigG += gN;
+            }
+            batchBigG = bigG;
             for (int fi = followers.Count - 1; fi >= 0; fi--)
             {
                 Follower f = followers[fi];
@@ -2043,7 +1464,10 @@ namespace SoftBodySuite.Jello
         FollowJob FusedPrep(Follower f, Vector3[] cb, Matrix4x4 M, float fit, float inf, float dyn, float folMaxMove, bool rigidFull)
         {
             int G = f.gRep.Length;
-            if (G < 256 * SoftBodySuite.Field.ParallelLoop.MinScale) return null;
+            // a garment too small to go wide on its own still joins the job when other garments
+            // make one (a few hundred groups cost nothing extra there, and run alone they were
+            // 56 stages on this thread with a handful of delegates made for each)
+            if (G < 256 * SoftBodySuite.Field.ParallelLoop.MinScale && (batchBigG == 0 || !followJoinSmall)) return null;
             Vector3[] D0 = f.gDisp, D1 = f.gDisp2;
             if (D0 == null || D1 == null || D0 == D1 || D0.Length != G || D1.Length != G) return null;
             // every setting read as FollowChain reads it
@@ -2152,6 +1576,8 @@ namespace SoftBodySuite.Jello
         int[] batchOff = new int[8];
         FollowJob[] fillJ; int[] fillOff;
         int batchN;
+        int batchBigG;   // groups in the garments that can go wide this frame (set by UpdateFollowers)
+        public static bool followJoinSmall = true;   // small garments ride along in the job when there is one
         System.Action<int, int, int> batchBody;
 
         void BatchAdd(Follower f, FollowJob j)
@@ -2179,6 +1605,78 @@ namespace SoftBodySuite.Jello
             }
         }
 
+        // ---- whole garments side by side ----
+        // The chain of one garment never reads another's data, so when the garments can be dealt
+        // out evenly the job needs no barrier at all: a thread takes a garment and runs all its
+        // stages. The stage-by-stage form above waits for the slowest chunk 50-odd times a frame.
+        // It stays for the cases where one garment is too big to share out (it would be the
+        // whole job's length) and for a busy pool. Same stages, same order within a garment:
+        // the same numbers.
+        public static bool followLanes = true;
+        public static float laneSlack = 1.3f;      // lanes run when the longest lane is within this of an even share...
+        public static float laneTail = 25000f;     // ...and no more than this much work (groups x stages, about 0.4 ms) over it:
+                                                   // a longer tail makes the caller wait long enough for the busy-CPU guard to count a stall
+        int[] laneOrder = new int[8];
+        float[] laneLoad = new float[8];
+        System.Action<int, int> laneBody;
+
+        void LaneChunk(int lo, int hi)
+        {
+            for (int q = lo; q < hi; q++)
+            {
+                FollowJob j = batchJ[laneOrder[q]];
+                int G = j.f.gRep.Length;
+                for (int st = 0; st < j.stN; st++) FollowStage(j, st, 0, G);
+            }
+        }
+
+        // Deal the garments out biggest first to the thread with the least so far (the way
+        // the pool hands out chunks) and say whether the longest thread is near an even share.
+        // Fills laneOrder with the garments, biggest first, when it is.
+        bool LanePlan()
+        {
+            int n = batchN;
+            if (!followLanes || n < 2) return false;
+            int helpers = SoftBodySuite.Field.LoopPool.Helpers;
+            int act = SoftBodySuite.Field.LoopPool.Active;
+            if (act >= 0 && act < helpers) helpers = act;
+            int cores = System.Environment.ProcessorCount;
+            int T = System.Math.Min(helpers + 1, cores);
+            if (T < 2) return false;
+            // pass4 check frames alternate the two ways of running the job, so each is compared
+            // with the stage-by-stage chain
+            if (p4Due && (p4Runs & 2) != 0) return false;
+            // the pool cuts a loop of n items into at most this many chunks: with fewer chunks
+            // than garments some chunks would hold several, in an order made for one each
+            if (n > System.Math.Min(cores, helpers + 1) * 4) return false;
+            if (laneOrder.Length < n) { laneOrder = new int[n * 2]; }
+            if (laneLoad.Length < T) laneLoad = new float[T];
+            float tot = 0f;
+            for (int b = 0; b < n; b++) { laneOrder[b] = b; tot += (float)batchJ[b].f.gRep.Length * batchJ[b].stN; }
+            if (tot < 40000f) return false;   // too little work to be worth waking anyone
+            // insertion sort, biggest first (a few dozen garments at most)
+            for (int a = 1; a < n; a++)
+            {
+                int v = laneOrder[a];
+                float cv = (float)batchJ[v].f.gRep.Length * batchJ[v].stN;
+                int k = a - 1;
+                while (k >= 0 && (float)batchJ[laneOrder[k]].f.gRep.Length * batchJ[laneOrder[k]].stN < cv) { laneOrder[k + 1] = laneOrder[k]; k--; }
+                laneOrder[k + 1] = v;
+            }
+            for (int t = 0; t < T; t++) laneLoad[t] = 0f;
+            float worst = 0f;
+            for (int a = 0; a < n; a++)
+            {
+                int low = 0;
+                for (int t = 1; t < T; t++) if (laneLoad[t] < laneLoad[low]) low = t;
+                FollowJob j = batchJ[laneOrder[a]];
+                laneLoad[low] += (float)j.f.gRep.Length * j.stN;
+                if (laneLoad[low] > worst) worst = laneLoad[low];
+            }
+            float even = tot / T;
+            return worst <= even * laneSlack && worst - even <= laneTail;
+        }
+
         void RunBatch()
         {
             if (batchBody == null) batchBody = BatchChunk;
@@ -2190,7 +1688,19 @@ namespace SoftBodySuite.Jello
                 if (j.stN > passes) passes = j.stN;
                 if (j.f.hasFill) fills++;
             }
-            SoftBodySuite.Field.ParallelLoop.ForPasses(passes, tot, 256, batchBody);
+            long tJob = SoftBodySuite.Field.FieldDiag.Stamp();
+            if (LanePlan())
+            {
+                if (p4Due) p4Lanes = true;
+                if (laneBody == null) laneBody = LaneChunk;
+                SoftBodySuite.Field.ParallelLoop.For(batchN, 1, laneBody);
+                SoftBodySuite.Field.FieldDiag.MarkSince("m.clo_job_lanes", tJob);
+            }
+            else
+            {
+                SoftBodySuite.Field.ParallelLoop.ForPasses(passes, tot, 256, batchBody);
+                SoftBodySuite.Field.FieldDiag.MarkSince("m.clo_job_passes", tJob);
+            }
             cloWrap += CloLap();   // the one-job chain counts as wrap time
             for (int b = 0; b < batchN; b++) if (batchJ[b].guardAt >= 0) batchJ[b].f.kFound = true;
             if (fills == 0) return;
@@ -2742,7 +2252,7 @@ namespace SoftBodySuite.Jello
         static int p4Runs;
         int p4Tick = 300, p4Diff, p4All;
         float p4Big;
-        bool p4Due, p4Ran;
+        bool p4Due, p4Ran, p4Lanes;
 
         class FollowCk
         {
@@ -2826,10 +2336,10 @@ namespace SoftBodySuite.Jello
         void P4Flush()
         {
             p4Ran = false; p4Due = false;
-            SoftBodySuite.Field.FieldDiag.Check("[SoftBody] pass4 check 'clothes chain': " + p4Diff + " of " + p4All + " differ (largest "
+            SoftBodySuite.Field.FieldDiag.Check("[SoftBody] pass4 check 'clothes chain" + (p4Lanes ? " lanes" : "") + "': " + p4Diff + " of " + p4All + " differ (largest "
                 + p4Big.ToString("G6", System.Globalization.CultureInfo.InvariantCulture) + " m)");
             p4Runs++;
-            p4Diff = 0; p4All = 0; p4Big = 0f;
+            p4Diff = 0; p4All = 0; p4Big = 0f; p4Lanes = false;
             if (p4Runs >= 8) for (int i = 0; i < followers.Count; i++) followers[i].ck4 = null;
         }
 
@@ -3978,99 +3488,10 @@ namespace SoftBodySuite.Jello
                     Debug.Log("[FollowDiag] painted body verts " + painted + "; bones by painted weight: " + sbd.ToString());
                 }
             }
-            // clean current-pose body, hashed for "what skin is under this garment vert"
-            paintPts = new Vector3[n];
-            paintGrid = new Dictionary<long, List<int>>();
-            for (int i = 0; i < n; i++)
-            {
-                paintPts[i] = bakedVerts[i] - (disp != null && i < disp.Length ? disp[i] : Vector3.zero) - UpDispAt(i);
-                long key = HashCell(paintPts[i], PAINT_CELL, 0, 0, 0);
-                List<int> l;
-                if (!paintGrid.TryGetValue(key, out l)) { l = new List<int>(8); paintGrid[key] = l; }
-                l.Add(i);
-            }
+            // the clean-body hash for "what skin is under this garment vert" is made by the bind itself
             if (followDiag)
                 Debug.Log("[FollowDiag] flesh bones (>= 3% of their weight in the paint): "
                     + string.Join(", ", new List<string>(shareBones).ToArray()));
-        }
-
-        int NearestBodyVert(Vector3 q, float maxD)
-        {
-            int best = -1; float bd = maxD * maxD;
-            for (int dx = -1; dx <= 1; dx++)
-                for (int dy = -1; dy <= 1; dy++)
-                    for (int dz = -1; dz <= 1; dz++)
-                    {
-                        List<int> l;
-                        if (!paintGrid.TryGetValue(HashCell(q, PAINT_CELL, dx, dy, dz), out l)) continue;
-                        for (int j = 0; j < l.Count; j++)
-                        {
-                            float d2 = (paintPts[l[j]] - q).sqrMagnitude;
-                            if (d2 < bd) { bd = d2; best = l[j]; }
-                        }
-                    }
-            return best;
-        }
-
-        bool SharesBone(BoneWeight gwv, Transform[] gb, int bodyVert)
-        {
-            if (bodyBW == null || bodyBoneNames == null) return true;   // cannot tell: do not refuse
-            BoneWeight bv = bodyBW[bodyVert];
-            return BoneIn(gwv.boneIndex0, gwv.weight0, gb, bv) || BoneIn(gwv.boneIndex1, gwv.weight1, gb, bv)
-                || BoneIn(gwv.boneIndex2, gwv.weight2, gb, bv) || BoneIn(gwv.boneIndex3, gwv.weight3, gb, bv);
-        }
-
-        bool BoneIn(int gIdx, float gW, Transform[] gb, BoneWeight bv)
-        {
-            if (gW <= 0.05f || gIdx < 0 || gIdx >= gb.Length || gb[gIdx] == null) return false;
-            string nm = gb[gIdx].name;
-            return Named(bv.boneIndex0, bv.weight0, nm) || Named(bv.boneIndex1, bv.weight1, nm)
-                || Named(bv.boneIndex2, bv.weight2, nm) || Named(bv.boneIndex3, bv.weight3, nm);
-        }
-
-        bool Named(int bIdx, float w, string nm)
-        {
-            return w > 0.02f && bIdx >= 0 && bIdx < bodyBoneNames.Length && bodyBoneNames[bIdx] == nm;
-        }
-
-        int FleshBoneGate(SkinnedMeshRenderer r, Vector3[] pts, Matrix4x4 toSrc, int[] gOfGlobal, List<int> gFirst, bool[] boneOkG)
-        {
-            EnsureFleshData();
-            lastFleshCand = 0;
-            if (shareBones == null || shareBones.Count == 0 || paintGrid == null) return 0;
-            Transform[] gb = r.bones;
-            BoneWeight[] gw = r.sharedMesh != null ? r.sharedMesh.boneWeights : null;
-            if (gb == null || gw == null || gw.Length != pts.Length) return 0;
-            bool[] bOk = new bool[gb.Length];
-            for (int b = 0; b < gb.Length; b++) bOk[b] = gb[b] != null && shareBones.Contains(gb[b].name);
-            bool[] cand = new bool[boneOkG.Length];
-            for (int i = 0; i < gw.Length; i++)
-            {
-                BoneWeight w = gw[i];
-                if ((w.weight0 > 0.05f && w.boneIndex0 < bOk.Length && bOk[w.boneIndex0])
-                    || (w.weight1 > 0.05f && w.boneIndex1 < bOk.Length && bOk[w.boneIndex1])
-                    || (w.weight2 > 0.05f && w.boneIndex2 < bOk.Length && bOk[w.boneIndex2])
-                    || (w.weight3 > 0.05f && w.boneIndex3 < bOk.Length && bOk[w.boneIndex3]))
-                    cand[gOfGlobal[i]] = true;
-            }
-            for (int gg = 0; gg < boneOkG.Length; gg++) if (cand[gg] && !boneOkG[gg]) lastFleshCand++;
-            int added = 0, refused = 0;
-            for (int gg = 0; gg < boneOkG.Length; gg++)
-            {
-                if (boneOkG[gg] || !cand[gg]) continue;
-                int nv = NearestBodyVert(toSrc.MultiplyPoint3x4(pts[gFirst[gg]]), 0.08f);
-                if (nv < 0 || paintW[nv] < 0.2f) continue;
-                // ...and the garment vert and that skin must share a bone. one rig's breasts hang
-                // down to her waist, so the skin "under" the skirt's waistband was breast, and
-                // the waistband (Hips / Spine) rode the breast jiggle: 92-111 mm. The leg
-                // harness (Right Leg) and the thigh skin (Right Leg + Thigh_R) do share one.
-                if (!SharesBone(gw[gFirst[gg]], gb, nv)) { refused++; continue; }
-                boneOkG[gg] = true; added++;
-            }
-            if (followDiag && refused > 0)
-                Debug.Log("[FollowDiag] '" + r.name + "': flesh fallback refused " + refused
-                    + " groups whose painted skin underneath belongs to other bones");
-            return added;
         }
 
         // World positions of this body's bones named in `names` (the regions' picked bones).
@@ -4091,29 +3512,20 @@ namespace SoftBodySuite.Jello
             return false;
         }
 
-        // nearest body distance for a vert the binder rejected, ignoring range and gate
-        float DiagDist(Vector3 q)
-        {
-            if (bindGrid == null) return -1f;
-            int bt; Vector3 cp, bar; bool via;
-            if (!bindGrid.NearestGatedWithin(q, Vector3.zero, 0.35f, 0.10f, out bt, out cp, out bar, out via)) return -1f;
-            return (q - cp).magnitude;
-        }
-
-        void FollowDiagBind(SkinnedMeshRenderer r, Vector3[] pts, int[] gOfGlobal, List<int> gFirst,
+        void FollowDiagBind(SkinnedMeshRenderer r, Vector3[] pts, int[] gOfGlobal, int[] gFirst,
                             int[] whyG, float[] distG, Follower f, float range, bool whole,
                             Vector3 offSrc, int[] tris)
         { FollowDiagBind(r, pts, gOfGlobal, gFirst, whyG, distG, f, range, whole, offSrc, tris, true); }
 
         // `report` false = a re-bind: only set up the runtime arrays, no log line, no CSV
-        void FollowDiagBind(SkinnedMeshRenderer r, Vector3[] pts, int[] gOfGlobal, List<int> gFirst,
+        void FollowDiagBind(SkinnedMeshRenderer r, Vector3[] pts, int[] gOfGlobal, int[] gFirst,
                             int[] whyG, float[] distG, Follower f, float range, bool whole,
                             Vector3 offSrc, int[] tris, bool report)
         {
             if (!followDiag) return;
             try
             {
-                int nG = gFirst.Count;
+                int nG = gFirst.Length;
                 if (!report && f == null) return;
                 string[] bn = null; int[] vb = new int[pts.Length];
                 for (int i = 0; i < vb.Length; i++) vb[i] = -1;
@@ -4280,228 +3692,6 @@ namespace SoftBodySuite.Jello
         // body: elsewhere the rest fit still holds and the cloth is left exactly as before.
         // Rigid accessories (the bow) are skipped; they already move as one piece.
         // =====================================================================
-        bool EnsureGuardGrid()
-        {
-            if (guardGrid != null && Time.time - guardGridT < 2f) return true;
-            if (display == null || bakedVerts == null || bakedNormals == null || bakedNormals.Length != bakedVerts.Length)
-                return false;
-            int n = bakedVerts.Length;
-            guardPts = new Vector3[n];
-            for (int i = 0; i < n; i++)
-                guardPts[i] = bakedVerts[i] - (disp != null && i < disp.Length ? disp[i] : Vector3.zero) - UpDispAt(i);
-            guardTris = display.triangles;
-            int nt = guardTris.Length / 3;
-            Vector3[] tn = new Vector3[nt];
-            for (int t = 0; t < nt; t++)
-            {
-                Vector3 sN = bakedNormals[guardTris[t * 3]] + bakedNormals[guardTris[t * 3 + 1]] + bakedNormals[guardTris[t * 3 + 2]];
-                float m = sN.magnitude;
-                tn[t] = m > 1e-9f ? sN / m : Vector3.up;
-            }
-            guardGrid = new RemeshCage.TriGrid(guardPts, guardTris, 0.02f);
-            guardGrid.triNormals = tn;
-            guardGridT = Time.time;
-            return true;
-        }
-
-        static int UfFind(int[] par, int x)
-        {
-            while (par[x] != x) { par[x] = par[par[x]]; x = par[x]; }
-            return x;
-        }
-
-        // One guard group's search against the skin for BuildSkinGuard: whether it is watched, its
-        // skin triangle, barycentric weights, side and rest height. Shared data is only read and
-        // the group writes its own slots, so groups can run side by side.
-        void GuardSearchGroup(int gg, Vector3[] pts, List<int> gFirst, List<Vector3> gNormSum, Matrix4x4 toSrc,
-                              float reach, float sunk, bool[] sWatch, bool[] sFix, int[] sA, int[] sB, int[] sC,
-                              float[] sSgn, float[] sH0, Vector3[] sBar)
-        {
-            Vector3 q = toSrc.MultiplyPoint3x4(pts[gFirst[gg]]);           // true position, no zone offset
-            Vector3 ns = gNormSum[gg];
-            Vector3 nq = ns.sqrMagnitude > 1e-6f ? toSrc.MultiplyVector(ns).normalized : Vector3.zero;
-            int bt; Vector3 cp, bar; bool via;
-            bool watch = guardGrid.NearestGatedWithin(q, nq, 0.35f, reach, out bt, out cp, out bar, out via)
-                         && (q - cp).sqrMagnitude <= reach * reach;
-            int a = -1, b = -1, c = -1; float sgn = 1f, h0 = 0f; bool fix = false;
-            if (watch)
-            {
-                a = guardTris[bt]; b = guardTris[bt + 1]; c = guardTris[bt + 2];
-                Vector3 nr = Vector3.Cross(guardPts[b] - guardPts[a], guardPts[c] - guardPts[a]);
-                if (nr.sqrMagnitude < 1e-14f) watch = false;
-                else
-                {
-                    sgn = Vector3.Dot(nr, bakedNormals[a] + bakedNormals[b] + bakedNormals[c]) < 0f ? -1f : 1f;
-                    nr = nr.normalized * sgn;
-                    h0 = Vector3.Dot(q - cp, nr);
-                    // Rests INSIDE this skin. Deeper than 1 cm it is usually not a layer over
-                    // it at all (a sleeve over the chest), unless the user says the model
-                    // itself sinks the cloth in that far: then it is lifted just above it.
-                    fix = sunk > 0f && h0 < 0f && h0 >= -sunk;
-                    if (h0 < -0.01f && !fix) watch = false;
-                }
-            }
-            if (!watch) { a = -1; b = -1; c = -1; fix = false; h0 = 0f; }
-            sWatch[gg] = watch; sFix[gg] = fix; sA[gg] = a; sB[gg] = b; sC[gg] = c;
-            sSgn[gg] = sgn; sH0[gg] = h0; sBar[gg] = bar;
-        }
-
-        // 'follower guard': a sample of the groups (every 16th root) searched again on this thread
-        // and compared with what the split search stored. The first 3 binds of a session. The
-        // reference is a second copy of the code, so a slip in either shows.
-        static int guardChecks;
-        void GuardCheck(string name, int nGlobal, bool[] gRoot, Vector3[] pts, List<int> gFirst, List<Vector3> gNormSum,
-                        Matrix4x4 toSrc, float reach, float sunk, bool[] sWatch, bool[] sFix, int[] sA, int[] sB, int[] sC,
-                        float[] sSgn, float[] sH0, Vector3[] sBar)
-        {
-            guardChecks++;
-            int n = 0, bad = 0, seen = 0;
-            for (int gg = 0; gg < nGlobal; gg++)
-            {
-                if (!gRoot[gg] || (seen++ & 15) != 0) continue;
-                n++;
-                Vector3 q = toSrc.MultiplyPoint3x4(pts[gFirst[gg]]);
-                Vector3 ns = gNormSum[gg];
-                Vector3 nq = ns.sqrMagnitude > 1e-6f ? toSrc.MultiplyVector(ns).normalized : Vector3.zero;
-                int bt; Vector3 cp, bar; bool via;
-                bool watch = guardGrid.NearestGatedWithin(q, nq, 0.35f, reach, out bt, out cp, out bar, out via)
-                             && (q - cp).sqrMagnitude <= reach * reach;
-                int a = -1, b = -1, c = -1; float sgn = 1f, h0 = 0f; bool fix = false;
-                if (watch)
-                {
-                    a = guardTris[bt]; b = guardTris[bt + 1]; c = guardTris[bt + 2];
-                    Vector3 nr = Vector3.Cross(guardPts[b] - guardPts[a], guardPts[c] - guardPts[a]);
-                    if (nr.sqrMagnitude < 1e-14f) watch = false;
-                    else
-                    {
-                        sgn = Vector3.Dot(nr, bakedNormals[a] + bakedNormals[b] + bakedNormals[c]) < 0f ? -1f : 1f;
-                        nr = nr.normalized * sgn;
-                        h0 = Vector3.Dot(q - cp, nr);
-                        fix = sunk > 0f && h0 < 0f && h0 >= -sunk;
-                        if (h0 < -0.01f && !fix) watch = false;
-                    }
-                }
-                if (!watch) { a = -1; b = -1; c = -1; fix = false; h0 = 0f; }
-                bool same = watch == sWatch[gg] && fix == sFix[gg] && a == sA[gg] && b == sB[gg] && c == sC[gg]
-                    && sgn == sSgn[gg] && h0 == sH0[gg]
-                    && bar.x == sBar[gg].x && bar.y == sBar[gg].y && bar.z == sBar[gg].z;
-                if (!same) bad++;
-            }
-            SoftBodySuite.Field.FieldDiag.Check("[SoftBody] pass2 check 'follower guard': " + bad + " of " + n + " differ (largest "
-                + (bad == 0 ? "0" : "?") + " m)");
-        }
-
-        void BuildSkinGuard(Follower f, string meshName, Matrix4x4 toSrc, Vector3[] pts, int[] gOfGlobal,
-                            List<int> gFirst, List<Vector3> gNormSum, int[] localOf, int[] tris)
-        {
-            f.kRep = null;
-            if (!EnsureGuardGrid()) return;
-            float reach = Mathf.Clamp(settingsRef.cloth.follow.guardReach, 0.005f, 0.3f);
-            float sunk = Mathf.Clamp(settingsRef.cloth.follow.guardSunk, 0f, 0.1f);
-            int nSunk = 0, nWatch = 0;
-            int nGlobal = gFirst.Count;
-            // Glue weld groups joined by an edge shorter than GUARD_WELD into one guard group:
-            // seams with verts 0.14 mm apart were bound to different skin triangles at a fold,
-            // pushed in two directions, and that sliver stretched 85-160x.
-            int[] par = new int[nGlobal];
-            for (int i = 0; i < nGlobal; i++) par[i] = i;
-            float w2 = GUARD_WELD * GUARD_WELD;
-            for (int t = 0; t + 2 < tris.Length; t += 3)
-                for (int e = 0; e < 3; e++)
-                {
-                    int va = tris[t + e], vb = tris[t + (e + 1) % 3];
-                    int ga = gOfGlobal[va], gb = gOfGlobal[vb];
-                    if (ga == gb) continue;
-                    if (toSrc.MultiplyVector(pts[va] - pts[vb]).sqrMagnitude > w2) continue;
-                    int ra = UfFind(par, ga), rb = UfFind(par, gb);
-                    if (ra != rb) par[ra] = rb;
-                }
-            int[] kOf = new int[nGlobal];
-            for (int i = 0; i < nGlobal; i++) kOf[i] = -1;
-            List<int> rp = new List<int>(), ta = new List<int>(), tb = new List<int>(), tc = new List<int>();
-            List<Vector3> br = new List<Vector3>();
-            List<float> sg = new List<float>(), rs = new List<float>();
-            List<bool> fx = new List<bool>();
-            // The searches against the skin are independent per group, so they run split over the
-            // loop pool into per-group results; the lists are then built in group order as before.
-            // (The union-find above compresses paths while it runs, so which groups are roots is
-            // settled first, on this thread.)
-            long tGuard = SoftBodySuite.Field.FieldDiag.Stamp();
-            bool[] gRoot = new bool[nGlobal];
-            for (int gg = 0; gg < nGlobal; gg++)
-            {
-                if (UfFind(par, gg) != gg) continue;   // bound once, by its root
-                int lg = localOf[gg];
-                if (lg >= 0 && f.gIsl != null && f.gIsl[lg] >= 0) continue;   // rigid piece: has its own motion
-                gRoot[gg] = true;
-            }
-            bool[] sWatch = new bool[nGlobal], sFix = new bool[nGlobal];
-            int[] sA = new int[nGlobal], sB = new int[nGlobal], sC = new int[nGlobal];
-            float[] sSgn = new float[nGlobal], sH0 = new float[nGlobal];
-            Vector3[] sBar = new Vector3[nGlobal];
-            Matrix4x4 toSrcP = toSrc;
-            SoftBodySuite.Field.ParallelLoop.For(nGlobal, 512, delegate (int g0, int g1)
-            {
-                for (int gg = g0; gg < g1; gg++)
-                    if (gRoot[gg])
-                        GuardSearchGroup(gg, pts, gFirst, gNormSum, toSrcP, reach, sunk, sWatch, sFix, sA, sB, sC, sSgn, sH0, sBar);
-            });
-            if (guardChecks < 3) GuardCheck(meshName, nGlobal, gRoot, pts, gFirst, gNormSum, toSrc, reach, sunk, sWatch, sFix, sA, sB, sC, sSgn, sH0, sBar);
-            for (int gg = 0; gg < nGlobal; gg++)
-            {
-                if (!gRoot[gg]) continue;
-                bool watch = sWatch[gg], fix = sFix[gg];
-                float h0 = sH0[gg];
-                if (fix) nSunk++;
-                if (watch) nWatch++;
-                kOf[gg] = rp.Count;
-                rp.Add(gFirst[gg]); ta.Add(sA[gg]); tb.Add(sB[gg]); tc.Add(sC[gg]); br.Add(sBar[gg]); sg.Add(sSgn[gg]);
-                rs.Add(fix ? GUARD_LIFT : h0); fx.Add(fix);
-            }
-            SoftBodySuite.Field.FieldDiag.MarkSince("m.bind.guard", tGuard);
-            for (int gg = 0; gg < nGlobal; gg++) kOf[gg] = kOf[UfFind(par, gg)];
-            int K = rp.Count;
-            if (K == 0 || nWatch == 0) return;
-            int[] cnt = new int[K];
-            for (int i = 0; i < pts.Length; i++) { int k = kOf[gOfGlobal[i]]; if (k >= 0) cnt[k]++; }
-            f.kMemStart = new int[K + 1];
-            for (int k = 0; k < K; k++) f.kMemStart[k + 1] = f.kMemStart[k] + cnt[k];
-            f.kMem = new int[f.kMemStart[K]];
-            int[] cur = new int[K];
-            for (int i = 0; i < pts.Length; i++) { int k = kOf[gOfGlobal[i]]; if (k >= 0) f.kMem[f.kMemStart[k] + cur[k]++] = i; }
-            List<int>[] adj = new List<int>[K];
-            for (int k = 0; k < K; k++) adj[k] = new List<int>(6);
-            for (int t = 0; t + 2 < tris.Length; t += 3)
-            {
-                int ka = kOf[gOfGlobal[tris[t]]], kb = kOf[gOfGlobal[tris[t + 1]]], kc = kOf[gOfGlobal[tris[t + 2]]];
-                if (ka >= 0 && kb >= 0 && ka != kb && !adj[ka].Contains(kb)) { adj[ka].Add(kb); adj[kb].Add(ka); }
-                if (kb >= 0 && kc >= 0 && kb != kc && !adj[kb].Contains(kc)) { adj[kb].Add(kc); adj[kc].Add(kb); }
-                if (ka >= 0 && kc >= 0 && ka != kc && !adj[ka].Contains(kc)) { adj[ka].Add(kc); adj[kc].Add(ka); }
-            }
-            f.kAdj = new int[K][];
-            f.kAdjLen = new float[K][];
-            for (int k = 0; k < K; k++)
-            {
-                f.kAdj[k] = adj[k].ToArray();
-                f.kAdjLen[k] = new float[f.kAdj[k].Length];
-                for (int j = 0; j < f.kAdj[k].Length; j++)   // Source space: the units pushes are measured in
-                    f.kAdjLen[k][j] = toSrc.MultiplyVector(pts[rp[k]] - pts[rp[f.kAdj[k][j]]]).magnitude;
-            }
-            f.kHeap = new MinHeap(256);
-            f.kTA = ta.ToArray(); f.kTB = tb.ToArray(); f.kTC = tc.ToArray();
-            f.kBar = br.ToArray(); f.kSign = sg.ToArray(); f.kRest = rs.ToArray(); f.kFix = fx.ToArray();
-            f.kCorr = new Vector3[K]; f.kCorr2 = new Vector3[K]; f.kNl = new Vector3[K]; f.kNs = new Vector3[K]; f.kNeed = new float[K];
-            f.kSeed = new int[K];
-            f.kWatched = nWatch;
-            f.kAnyFix = nSunk > 0;   // nSunk counts exactly the true entries of kFix
-            f.kRep = rp.ToArray();
-            if (settingsRef.cloth.follow.tightFit) BuildTightFit(f, toSrc, pts);
-            Debug.Log("[FollowDiag] '" + meshName + "' skin guard watches " + nWatch + " groups (+" + (K - nWatch) + " that only carry its falloff) of " + nGlobal
-                + " (within " + (reach * 1000f).ToString("0") + "mm of the skin, seams under "
-                + (GUARD_WELD * 1000f).ToString("0") + "mm glued"
-                + (sunk > 0f ? ", " + nSunk + " sunk up to " + (sunk * 1000f).ToString("0") + "mm will be lifted" : "") + ")");
-        }
-
         // this group's skin normal on the body as rendered, pointing out (zero if degenerate)
         Vector3 GuardNormal(Follower f, int k, Vector3[] fin)
         {
@@ -4613,16 +3803,21 @@ namespace SoftBodySuite.Jello
             GuardFind(f, f.kFin, f.kMi, f.kGap, (int)((long)lo * K / G), (int)((long)hi * K / G));
         }
 
+        int[] guardAct;   // the groups the guard pushes this frame, in group order (shared by the garments)
+
         // the guard's rounding passes over the push field: pass p reads one of kCorr / kCorr2
-        // and writes the other, each group its own slot (it was one pool job per pass)
+        // and writes the other, each group its own slot (it was one pool job per pass). Only the
+        // pushed groups are visited (guardAct[lo..hi)); every other slot of both buffers is zero
+        // and stays zero, which is what the old pass over all groups copied across.
         void GuardSpread(Follower f, int pass, int lo, int hi)
         {
             Vector3[] src = (pass & 1) == 0 ? f.kCorr : f.kCorr2, dst = (pass & 1) == 0 ? f.kCorr2 : f.kCorr;
-            int[][] kAdj = f.kAdj; float[] kNeed = f.kNeed;
-            for (int k = lo; k < hi; k++)
+            int[][] kAdj = f.kAdj; int[] act = guardAct;
+            for (int i = lo; i < hi; i++)
             {
+                int k = act[i];
                 int[] nb = kAdj[k];
-                if (nb.Length == 0 || kNeed[k] <= 0f) { dst[k] = src[k]; continue; }
+                if (nb.Length == 0) { dst[k] = src[k]; continue; }
                 float ax = 0f, ay = 0f, az = 0f;
                 for (int j = 0; j < nb.Length; j++) { Vector3 v = src[nb[j]]; ax = ax + v.x; ay = ay + v.y; az = az + v.z; }
                 float dn = nb.Length;
@@ -4682,6 +3877,10 @@ namespace SoftBodySuite.Jello
                 SoftBodySuite.Field.ParallelLoop.For(K, 512, f.kFind);
             }
             float[] kNeed = f.kNeed;
+            // One look at every group: count the pushes, drop the "too deep" ones and queue the
+            // rest for the sweep below (in group order, as the separate loop did).
+            MinHeap hp = f.kHeap;
+            hp.Count = 0;
             int hits = 0;
             for (int k = 0; k < K; k++)
             {
@@ -4690,6 +3889,15 @@ namespace SoftBodySuite.Jello
                 if (nk < 0f) { kNeed[k] = 0f; if (followDiag) f.dGuardDeep++; continue; }
                 hits++;
                 if (followDiag && nk > f.dGuardMax) f.dGuardMax = nk;
+                if (nk > 0f)
+                {
+                    // Only a push that can lift some neighbour (cand > 1e-6 is needed for that, kNeed
+                    // never being negative here) has anything to do in the sweep; the rest would be
+                    // popped and do nothing.
+                    float[] ln0 = f.kAdjLen[k];
+                    for (int j = 0; j < ln0.Length; j++)
+                        if ((float)(nk - slope * ln0[j]) > 1e-6f) { hp.Push(-nk, k); break; }
+                }
             }
             if (followDiag) f.dGuardHits += hits;
             if (followDiag)
@@ -4697,14 +3905,11 @@ namespace SoftBodySuite.Jello
                 if (f.dGuardV == null || f.dGuardV.Length != f.verts.Length) f.dGuardV = new float[f.verts.Length];
                 else System.Array.Clear(f.dGuardV, 0, f.dGuardV.Length);
             }
-            if (hits == 0) return;
+            if (hits == 0) { hp.Count = 0; return; }
             // CONE SPREAD on the push SIZE: every pushed group lifts its neighbours by its own
             // push minus slope x the cloth distance between them (largest-first sweep). Each
             // group then moves along ITS OWN skin normal: inheriting the pusher's direction
             // carried sideways shoves across the cleavage and round the back.
-            MinHeap hp = f.kHeap;
-            hp.Count = 0;
-            for (int k = 0; k < K; k++) if (kNeed[k] > 0f) hp.Push(-kNeed[k], k);
             while (hp.Count > 0)
             {
                 float key; int k;
@@ -4726,38 +3931,43 @@ namespace SoftBodySuite.Jello
             float n10 = M.m10, n11 = M.m11, n12 = M.m12;
             float n20 = M.m20, n21 = M.m21, n22 = M.m22;
             Vector3[] kNs = f.kNs, kCorr = f.kCorr, kNl = f.kNl;
+            // The pushed groups (now including the ones a neighbour lifted) are listed once here.
+            // kCorr, kCorr2 and kNl are all zero outside this list when a frame starts and are
+            // cleared again at the end, so nothing below needs to touch the other groups.
+            int[] act = guardAct;
+            if (act == null || act.Length < K) { act = new int[K]; guardAct = act; }
+            int na = 0;
             for (int k = 0; k < K; k++)
             {
-                float vx = 0f, vy = 0f, vz = 0f;
                 float nd = kNeed[k];
-                if (nd > 0f)
+                if (!(nd > 0f)) continue;
+                act[na++] = k;
+                // lifted by a neighbour: its own skin normal if it has a skin triangle,
+                // else (passive cloth off the skin) the direction of the push it carries
+                Vector3 ns = kNs[k];
+                if (ns.x * ns.x + ns.y * ns.y + ns.z * ns.z < 9.99999944E-11f)   // == Vector3.zero
                 {
-                    // lifted by a neighbour: its own skin normal if it has a skin triangle,
-                    // else (passive cloth off the skin) the direction of the push it carries
-                    Vector3 ns = kNs[k];
-                    if (ns.x * ns.x + ns.y * ns.y + ns.z * ns.z < 9.99999944E-11f)   // == Vector3.zero
-                    {
-                        ns = f.kTA[k] >= 0 ? GuardNormalC(f, k, fin) : kNs[f.kSeed[k]];
-                        kNs[k] = ns;
-                    }
-                    float tx = ns.x * nd, ty = ns.y * nd, tz = ns.z * nd;
-                    vx = n00 * tx + n01 * ty + n02 * tz;
-                    vy = n10 * tx + n11 * ty + n12 * tz;
-                    vz = n20 * tx + n21 * ty + n22 * tz;
+                    ns = f.kTA[k] >= 0 ? GuardNormalC(f, k, fin) : kNs[f.kSeed[k]];
+                    kNs[k] = ns;
                 }
+                float tx = ns.x * nd, ty = ns.y * nd, tz = ns.z * nd;
+                float vx = n00 * tx + n01 * ty + n02 * tz;
+                float vy = n10 * tx + n11 * ty + n12 * tz;
+                float vz = n20 * tx + n21 * ty + n22 * tz;
                 kCorr[k] = new Vector3(vx, vy, vz); kNl[k] = new Vector3(vx, vy, vz);   // kNl keeps the floor for after the rounding
             }
             // round the cone's tip off, then lift every group back to its floor: the flesh
             // makes a soft bulge in the cloth, never a tent or a hole
-            SoftBodySuite.Field.ParallelLoop.ForPasses(GUARD_SPREAD, K, 1024, f.kSpread);
+            SoftBodySuite.Field.ParallelLoop.ForPasses(GUARD_SPREAD, na, 1024, f.kSpread);
             // an odd number of passes ends in the other buffer: swap the names, as the passes did
             if ((GUARD_SPREAD & 1) == 1) { Vector3[] sw = f.kCorr; f.kCorr = f.kCorr2; f.kCorr2 = sw; }
             kCorr = f.kCorr;
+            Vector3[] kCorr2 = f.kCorr2;
             Vector3[] verts = f.verts;
             int[] kMemStart = f.kMemStart, kMem = f.kMem;
-            for (int k = 0; k < K; k++)
+            for (int i = 0; i < na; i++)
             {
-                if (kNeed[k] <= 0f) continue;
+                int k = act[i];
                 Vector3 fl = kNl[k];
                 float flm = (float)System.Math.Sqrt(fl.x * fl.x + fl.y * fl.y + fl.z * fl.z);
                 Vector3 cc = kCorr[k];
@@ -4771,7 +3981,6 @@ namespace SoftBodySuite.Jello
                         float sc = flm - have;
                         float ux = dx * sc, uy = dy * sc, uz = dz * sc;
                         cx = cx + ux; cy = cy + uy; cz = cz + uz;
-                        kCorr[k] = new Vector3(cx, cy, cz);
                     }
                 }
                 float ddx = cx * str, ddy = cy * str, ddz = cz * str;
@@ -4787,6 +3996,7 @@ namespace SoftBodySuite.Jello
                     float dm = (float)System.Math.Sqrt(ddx * ddx + ddy * ddy + ddz * ddz);
                     for (int mm = kMemStart[k]; mm < e; mm++) f.dGuardV[kMem[mm]] = dm;
                 }
+                kCorr[k] = Vector3.zero; kCorr2[k] = Vector3.zero; kNl[k] = Vector3.zero;
             }
         }
 
@@ -4845,6 +4055,8 @@ namespace SoftBodySuite.Jello
             P2Keep(ref p5Tmp, f.verts, n);
             System.Array.Copy(f.ckV, f.verts, n);
             ApplySkinGuardRef(f, M, guardFin);
+            // the reference leaves its scratch behind; the guard expects it zero outside the pushed groups
+            System.Array.Clear(f.kCorr, 0, f.kCorr.Length); System.Array.Clear(f.kCorr2, 0, f.kCorr2.Length); System.Array.Clear(f.kNl, 0, f.kNl.Length);
             for (int i = 0; i < n; i++) P5Vec(P5_GUARD, p5Tmp[i], f.verts[i]);
         }
 
@@ -4978,111 +4190,10 @@ namespace SoftBodySuite.Jello
             }
         }
 
-        // ---- floating islands -------------------------------------------------
-        // Which groups sit further than floatDist from the real skin (the whole body render
-        // mesh, clean pose), not from the bound triangle. The first version measured the
-        // bound triangle, and in cage mode that is the painted region only, so a top
-        // lying right on the ribcage read as "100% off-body" and was frozen solid along
-        // with the bow. Nearest body vert, via a hash grid of cell = floatDist: within
-        // half an edge of the true surface distance, which is plenty against 20 mm.
-        bool[] OffSkinFlags(Follower f, Matrix4x4 toSrc, Vector3[] pts)
-        {
-            int G = f.gRep.Length;
-            bool[] far = new bool[G];
-            if (bakedVerts == null || settingsRef == null) return far;
-            float cell = Mathf.Max(0.004f, settingsRef.cloth.follow.floatDist);
-            float c2 = cell * cell;
-            Dictionary<long, List<int>> grid = new Dictionary<long, List<int>>();
-            Vector3[] body = new Vector3[bakedVerts.Length];
-            for (int i = 0; i < bakedVerts.Length; i++)
-            {
-                body[i] = bakedVerts[i] - (disp != null && i < disp.Length ? disp[i] : Vector3.zero) - UpDispAt(i);
-                long k = HashCell(body[i], cell, 0, 0, 0);
-                List<int> l;
-                if (!grid.TryGetValue(k, out l)) { l = new List<int>(8); grid[k] = l; }
-                l.Add(i);
-            }
-            for (int g = 0; g < G; g++)
-            {
-                Vector3 q = toSrc.MultiplyPoint3x4(pts[f.gRep[g]]);
-                bool near = false;
-                for (int dx = -1; dx <= 1 && !near; dx++)
-                    for (int dy = -1; dy <= 1 && !near; dy++)
-                        for (int dz = -1; dz <= 1 && !near; dz++)
-                        {
-                            List<int> l;
-                            if (!grid.TryGetValue(HashCell(q, cell, dx, dy, dz), out l)) continue;
-                            for (int j = 0; j < l.Count; j++)
-                                if ((body[l[j]] - q).sqrMagnitude <= c2) { near = true; break; }
-                        }
-                far[g] = !near;
-            }
-            return far;
-        }
-
         static long HashCell(Vector3 p, float cell, int dx, int dy, int dz)
         {
             long x = Mathf.FloorToInt(p.x / cell) + dx, y = Mathf.FloorToInt(p.y / cell) + dy, z = Mathf.FloorToInt(p.z / cell) + dz;
             return ((x & 0x1FFFFF) << 42) | ((y & 0x1FFFFF) << 21) | (z & 0x1FFFFF);
-        }
-
-        void FindFloatingIslands(Follower f, string meshName, bool[] offSkin)
-        {
-            f.gIsl = null; f.islN = 0; f.islQ = null; f.islMem = null; f.islBin = null;
-            if (settingsRef == null) return;
-            float floatD = Mathf.Max(0.001f, settingsRef.cloth.follow.floatDist);
-            int G = f.gRep.Length;
-            int[] isl = new int[G];
-            for (int g = 0; g < G; g++) isl[g] = -1;
-            List<int> stack = new List<int>(), members = new List<int>();
-            int id = 0; int rigidGroups = 0;
-            System.Text.StringBuilder sb = new System.Text.StringBuilder();
-            int[] tmp = new int[G];
-            for (int g = 0; g < G; g++) tmp[g] = -2;
-            for (int s0 = 0; s0 < G; s0++)
-            {
-                if (tmp[s0] != -2) continue;
-                members.Clear(); stack.Clear(); stack.Add(s0); tmp[s0] = -3;
-                while (stack.Count > 0)
-                {
-                    int a = stack[stack.Count - 1]; stack.RemoveAt(stack.Count - 1);
-                    members.Add(a);
-                    int[] nb = f.gAdj[a];
-                    for (int j = 0; j < nb.Length; j++) if (tmp[nb[j]] == -2) { tmp[nb[j]] = -3; stack.Add(nb[j]); }
-                }
-                int far = 0, real = 0;
-                for (int j = 0; j < members.Count; j++)
-                {
-                    int g = members[j];
-                    if (f.gIsFill[g]) continue;
-                    real++;
-                    if (offSkin != null ? offSkin[g] : f.gOffRest[g].magnitude > floatD) far++;
-                }
-                // floating = most of the piece hangs off the body, and big enough to fit
-                bool floating = real >= 8 && far * 10 >= real * 6;
-                for (int j = 0; j < members.Count; j++) tmp[members[j]] = -1;
-                if (!floating) continue;
-                for (int j = 0; j < members.Count; j++) isl[members[j]] = id;
-                rigidGroups += members.Count;
-                if (sb.Length > 0) sb.Append(", ");
-                sb.Append(members.Count).Append(" groups (").Append(far * 100 / Mathf.Max(1, real)).Append("% off-body)");
-                id++;
-            }
-            if (id == 0) return;
-            f.gIsl = isl; f.islN = id;
-            // each island's groups in ascending order: the fit used to scan every group of
-            // the garment once per island (3 sweeps each); same order = same sums
-            int[] cnt = new int[id];
-            for (int g = 0; g < G; g++) if (isl[g] >= 0) cnt[isl[g]]++;
-            f.islMem = new int[id][];
-            for (int k = 0; k < id; k++) f.islMem[k] = new int[cnt[k]];
-            for (int k = 0; k < id; k++) cnt[k] = 0;
-            for (int g = 0; g < G; g++) if (isl[g] >= 0) f.islMem[isl[g]][cnt[isl[g]]++] = g;
-            f.islBin = IslandBins(f.islMem);
-            f.islQ = new Quaternion[id];
-            for (int i = 0; i < id; i++) f.islQ[i] = Quaternion.identity;
-            Debug.Log("[FollowDiag] '" + meshName + "' " + id + " floating piece(s) will move rigidly (beyond "
-                + (floatD * 1000f).ToString("0") + "mm): " + sb.ToString());
         }
 
         // Replace each floating island's per-group motion with ONE best-fit rigid motion:
@@ -5374,9 +4485,11 @@ namespace SoftBodySuite.Jello
             diagReported.Clear();   // a fresh bind (new range / offset) gets a fresh report
             folRetryT = 0f; folRangeT = 0f;
             folCage = null; folGenActive = false;
-            bindGrid = null; bindPts = null; bindTris = null;
+            ResetBindGrid();
+            if (bindJob != null) { bindJob.cancelled = true; if (bindJob.bk != null) { Object.Destroy(bindJob.bk); bindJob.bk = null; } }
+            bindGen++;
             shareBones = null; paintW = null; paintGrid = null; paintPts = null; bodyBW = null; bodyBoneNames = null;   // paint may have changed
-            guardGrid = null; guardPts = null; guardTris = null; guardFin = null;
+            guardState = null; guardFin = null;
             // drop the timing mirrors: a rebuilt cage has a different vert count, and a
             // held frame would otherwise feed followers a stale wrong-length field
             cageOut = null; cageHeld = null; cagePrev = null; cageHeldValid = false;

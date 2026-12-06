@@ -57,6 +57,26 @@ namespace SoftBodySuite.Field
             denPass = DenPass;
         }
 
+        // ------------------------------------------------------------ touched band
+        // Most of what gets blurred is nonzero on a few nodes only (a contact footprint, a
+        // handful of self-hit corrections). A round of the blur never makes a node nonzero
+        // unless one of its neighbours was, so after r rounds the nonzero part lies within r
+        // hops of the input's. The rounds then only visit that band, and everything outside it
+        // is left at the zero the plain loops would have given. The arithmetic per visited
+        // node is the plain loop's, so every number comes out the same.
+        //
+        // The nodes sit in bq in breadth-first order and bcnt[r] says how many lie within r
+        // hops, so "the nodes within r hops" is the prefix bq[0 .. bcnt[r]). When the band
+        // would cover most of the cage the plain loops win (they can go wide on the loop pool),
+        // so the walk gives up early and the old path runs.
+        internal static bool UseBand = true;
+        internal static float BandFrac = 0.5f;      // band path only while its node-rounds stay under this share of rounds * n
+        const int MaxBandRounds = 512;
+        int[] bq, bmark, bcnt;
+        int bstamp;
+        // counters for the bench
+        internal static int BandCalls, DenseCalls;
+
         // Cages with at least this many nodes run their rounds on the loop pool, all the
         // rounds of one blur (and the final divide) as a single job (ParallelLoop.ForPasses:
         // a round starts when every node of the one before is done, so the numbers are those
@@ -76,9 +96,70 @@ namespace SoftBodySuite.Field
                 ones = new float[g.n];
                 for (int i = 0; i < g.n; i++) ones[i] = 1f;
             }
+            if (bq == null || bq.Length != g.n)
+            {
+                bq = new int[g.n]; bmark = new int[g.n]; bstamp = 0;
+            }
+            if (bcnt == null) bcnt = new int[MaxBandRounds + 2];
         }
 
         public CageGraph Graph { get { return g; } }
+
+        void NextStamp()
+        {
+            if (++bstamp == int.MaxValue)
+            {
+                for (int i = 0; i < bmark.Length; i++) bmark[i] = 0;
+                bstamp = 1;
+            }
+        }
+
+        // Breadth-first levels outward from bq[0 .. seeds): bcnt[r] = nodes within r hops, for
+        // r = 1 .. rounds (bcnt[0] = seeds). False when the rounds would visit more than BandFrac
+        // of what the plain loops do.
+        //   down false: round p visits level p + 1 (the nonzero part grows each round).
+        //   down true:  round p visits level rounds - 1 - p (the output is wanted on a small set
+        //               and every earlier round needs one more hop around it).
+        bool Levels(int seeds, int rounds, bool down)
+        {
+            if (rounds > MaxBandRounds || rounds < 1) return false;
+            int n = g.n;
+            NextStamp();
+            for (int q = 0; q < seeds; q++) bmark[bq[q]] = bstamp;
+            int[] ns = g.nbrStart, ni = g.nbrIdx;
+            int tail = seeds, head = 0;
+            bcnt[0] = seeds;
+            double lim = (double)BandFrac * rounds * n;
+            double sum = down ? seeds : 0.0;
+            for (int r = 1; r <= rounds; r++)
+            {
+                int end = tail;
+                for (int q = head; q < end; q++)
+                {
+                    int i = bq[q];
+                    int e = ns[i + 1];
+                    for (int j = ns[i]; j < e; j++)
+                    {
+                        int m = ni[j];
+                        if (bmark[m] == bstamp) continue;
+                        bmark[m] = bstamp; bq[tail++] = m;
+                    }
+                }
+                head = end;
+                bcnt[r] = tail;
+                if (down)
+                {
+                    if (r < rounds) { sum += tail; if (sum + (double)(rounds - 1 - r) * tail > lim) return false; }
+                    else if (sum + tail > lim) return false;   // the input level, read by the first round
+                }
+                else
+                {
+                    sum += tail;
+                    if (sum + (double)(rounds - r) * tail > lim) return false;
+                }
+            }
+            return true;
+        }
 
         // ------------------------------------------------------------ weight channel
         // The weight (denominator) channel of the normalised blur starts from the paint
@@ -188,27 +269,86 @@ namespace SoftBodySuite.Field
                 for (int i = 0; i < n; i++) outp[i] = x[i];
                 return;
             }
-            // the values start as x * mask. All zero stays all zero through every round
-            // (0 + (0 - 0) * mix), and 0 / weight is 0, so that frame needs no rounds.
-            bool any = false;
-            for (int i = 0; i < n; i++)
-            {
-                float wi = w != null ? w[i] : 1f;
-                float v = x[i] * wi;
-                num[i] = v;
-                if (v != 0f) any = true;
-            }
-            if (!any)
+            int sup;
+            if (!InitScalar(x, w, out sup))
             {
                 for (int i = 0; i < n; i++) outp[i] = 0f;
                 return;
             }
             float[] dn = DenFor(w, iters, weight);
+            if (UseBand && (long)sup * 4 <= n && BandScalar(sup, iters, weight, dn, x, w, outp)) return;
+            RunDenseScalar(dn, iters, weight, outp);
+        }
+
+        // the values start as x * mask. All zero stays all zero through every round
+        // (0 + (0 - 0) * mix), and 0 / weight is 0, so that frame needs no rounds.
+        // The nonzero nodes are listed at the front of bq.
+        bool InitScalar(float[] x, float[] w, out int sup)
+        {
+            int n = g.n;
+            int[] q = bq;
+            int c = 0;
+            for (int i = 0; i < n; i++)
+            {
+                float wi = w != null ? w[i] : 1f;
+                float v = x[i] * wi;
+                num[i] = v;
+                if (v != 0f) q[c++] = i;
+            }
+            sup = c;
+            return c > 0;
+        }
+
+        void RunDenseScalar(float[] dn, int iters, float weight, float[] outp)
+        {
+            DenseCalls++;
             // Each round reads only the previous round (num -> num2), so the nodes are
             // independent within a round and the round can run on every core.
             jNs = g.nbrStart; jNi = g.nbrIdx; jWeight = weight;
             jA = num; jA2 = num2; jDn = dn; jOutS = outp; jRounds = iters;
-            ParallelLoop.ForPasses(iters + 1, n, PoolMin, scalPass);
+            ParallelLoop.ForPasses(iters + 1, g.n, PoolMin, scalPass);
+        }
+
+        // Rounds over the band only. num holds x * mask everywhere (zero outside the support);
+        // num2 is cleared, so a node a round has not reached yet reads as the zero it is.
+        bool BandScalar(int sup, int iters, float weight, float[] dn, float[] x, float[] w, float[] outp)
+        {
+            int n = g.n;
+            if (!Levels(sup, iters, false)) return false;
+            bool chk = BandCheckDue();
+            if (chk) { if (ckS == null || ckS.Length != n) { ckS = new float[n]; ckS2 = new float[n]; } Array.Copy(x, ckS, n); }
+            BandCalls++;
+            int[] ns = g.nbrStart, ni = g.nbrIdx, q = bq;
+            float[] A0 = num, A1 = num2;
+            Array.Clear(A1, 0, n);
+            for (int p = 0; p < iters; p++)
+            {
+                float[] A = (p & 1) == 0 ? A0 : A1, A2 = (p & 1) == 0 ? A1 : A0;
+                int cnt = bcnt[p + 1];
+                for (int t = 0; t < cnt; t++)
+                {
+                    int i = q[t];
+                    int s = ns[i], e = ns[i + 1];
+                    int k = e - s;
+                    if (k <= 0) { A2[i] = A[i]; continue; }
+                    float an = 0f;
+                    for (int j = s; j < e; j++) an += A[ni[j]];
+                    float inv = 1f / k;
+                    A2[i] = A[i] + (an * inv - A[i]) * weight;
+                }
+            }
+            float[] R = (iters & 1) == 0 ? A0 : A1;
+            Array.Clear(outp, 0, n);
+            int fin = bcnt[iters];
+            for (int t = 0; t < fin; t++) { int i = q[t]; outp[i] = R[i] / Mathf.Max(dn[i], 1e-6f); }
+            if (chk)
+            {
+                int sup2; InitScalar(ckS, w, out sup2);
+                float[] dn2 = DenFor(w, iters, weight);
+                RunDenseScalar(dn2, iters, weight, ckS2);
+                BandCheckReport("scalar", n, CountDiff(outp, ckS2, n, null, 0));
+            }
+            return true;
         }
 
         void ScalarPass(int pass, int lo, int hi)
@@ -247,23 +387,188 @@ namespace SoftBodySuite.Field
                 for (int i = 0; i < n; i++) outp[i] = x[i];
                 return;
             }
-            bool any = false;
-            for (int i = 0; i < n; i++)
-            {
-                float wi = w != null ? w[i] : 1f;
-                Vector3 v = x[i] * wi;
-                vnum[i] = v;
-                if (v.x != 0f || v.y != 0f || v.z != 0f) any = true;
-            }
-            if (!any)
+            int sup;
+            if (!InitVector(x, w, out sup))
             {
                 for (int i = 0; i < n; i++) outp[i] = Vector3.zero;
                 return;
             }
             float[] dn = DenFor(w, iters, weight);
+            if (UseBand && (long)sup * 4 <= n && BandVector(sup, iters, weight, dn, x, w, outp)) return;
+            RunDenseVector(dn, iters, weight, outp);
+        }
+
+        bool InitVector(Vector3[] x, float[] w, out int sup)
+        {
+            int n = g.n;
+            int[] q = bq;
+            int c = 0;
+            for (int i = 0; i < n; i++)
+            {
+                float wi = w != null ? w[i] : 1f;
+                Vector3 v = x[i] * wi;
+                vnum[i] = v;
+                if (v.x != 0f || v.y != 0f || v.z != 0f) q[c++] = i;
+            }
+            sup = c;
+            return c > 0;
+        }
+
+        void RunDenseVector(float[] dn, int iters, float weight, Vector3[] outp)
+        {
+            DenseCalls++;
             jNs = g.nbrStart; jNi = g.nbrIdx; jWeight = weight;
             jV = vnum; jV2 = vnum2; jDn = dn; jOutV = outp; jRounds = iters;
-            ParallelLoop.ForPasses(iters + 1, n, PoolMin, vecPass);
+            ParallelLoop.ForPasses(iters + 1, g.n, PoolMin, vecPass);
+        }
+
+        bool BandVector(int sup, int iters, float weight, float[] dn, Vector3[] x, float[] w, Vector3[] outp)
+        {
+            int n = g.n;
+            if (!Levels(sup, iters, false)) return false;
+            bool chk = BandCheckDue();
+            if (chk) { if (ckV == null || ckV.Length != n) { ckV = new Vector3[n]; ckV2 = new Vector3[n]; } Array.Copy(x, ckV, n); }
+            BandCalls++;
+            int[] ns = g.nbrStart, ni = g.nbrIdx, q = bq;
+            Vector3[] A0 = vnum, A1 = vnum2;
+            Array.Clear(A1, 0, n);
+            for (int p = 0; p < iters; p++)
+            {
+                Vector3[] V = (p & 1) == 0 ? A0 : A1, V2 = (p & 1) == 0 ? A1 : A0;
+                int cnt = bcnt[p + 1];
+                for (int t = 0; t < cnt; t++) StepNode(q[t], ns, ni, V, V2, weight);
+            }
+            Vector3[] R = (iters & 1) == 0 ? A0 : A1;
+            Array.Clear(outp, 0, n);
+            int fin = bcnt[iters];
+            for (int t = 0; t < fin; t++) { int i = q[t]; outp[i] = R[i] / Mathf.Max(dn[i], 1e-6f); }
+            if (chk)
+            {
+                int sup2; InitVector(ckV, w, out sup2);
+                float[] dn2 = DenFor(w, iters, weight);
+                RunDenseVector(dn2, iters, weight, ckV2);
+                BandCheckReport("vector", n, CountDiff(outp, ckV2, n, null, 0));
+            }
+            return true;
+        }
+
+        // one node of one round, the same arithmetic as VectorPass
+        static void StepNode(int i, int[] ns, int[] ni, Vector3[] V, Vector3[] V2, float weight)
+        {
+            int s = ns[i], e = ns[i + 1];
+            int k = e - s;
+            if (k <= 0) { V2[i] = V[i]; return; }
+            float ax = 0f, ay = 0f, az = 0f;
+            for (int j = s; j < e; j++) { Vector3 v = V[ni[j]]; ax += v.x; ay += v.y; az += v.z; }
+            float inv = 1f / k;
+            Vector3 c = V[i];
+            V2[i] = new Vector3(c.x + (ax * inv - c.x) * weight,
+                                c.y + (ay * inv - c.y) * weight,
+                                c.z + (az * inv - c.z) * weight);
+        }
+
+        // ---------------------------------------------------------------- output wanted on a few nodes
+        // out[i] for the nodes in need[0 .. count), as Blur of (a + b) would give them; nothing
+        // else in outp is written. The corrective smooth reads its blur only where the halo is
+        // above zero, and a node's value after r rounds depends on the nodes within r hops
+        // only, so round p is run on the nodes within (rounds - 1 - p) hops of that set and
+        // the init on those within `rounds` hops. False: the band is not worth it (or the
+        // arguments are not usable) and nothing was written; the caller runs Blur.
+        public bool BlurNeeded(Vector3[] a, Vector3[] b, float[] w, int iters, float weight,
+                               Vector3[] outp, int[] need, int count)
+        {
+            if (g == null || outp == null || a == null || b == null || need == null) return false;
+            int n = g.n;
+            if (num == null || num.Length != n) SetGraph(g);
+            if (!UseBand || iters <= 0 || count <= 0 || count > n) return false;
+            if ((long)count * 4 > n) return false;
+            Array.Copy(need, bq, count);
+            if (!Levels(count, iters, true)) return false;
+            bool chk = BandCheckDue();
+            if (chk)
+            {
+                if (ckV == null || ckV.Length != n) { ckV = new Vector3[n]; ckV2 = new Vector3[n]; }
+            }
+            BandCalls++;
+            float[] dn = DenFor(w, iters, weight);
+            int[] ns = g.nbrStart, ni = g.nbrIdx, q = bq;
+            Vector3[] A0 = vnum, A1 = vnum2;
+            int init = bcnt[iters];
+            for (int t = 0; t < init; t++)
+            {
+                int i = q[t];
+                float wi = w != null ? w[i] : 1f;
+                A0[i] = (a[i] + b[i]) * wi;
+            }
+            for (int p = 0; p < iters; p++)
+            {
+                Vector3[] V = (p & 1) == 0 ? A0 : A1, V2 = (p & 1) == 0 ? A1 : A0;
+                int cnt = bcnt[iters - 1 - p];
+                for (int t = 0; t < cnt; t++) StepNode(q[t], ns, ni, V, V2, weight);
+            }
+            Vector3[] R = (iters & 1) == 0 ? A0 : A1;
+            for (int t = 0; t < count; t++) { int i = q[t]; outp[i] = R[i] / Mathf.Max(dn[i], 1e-6f); }
+            if (chk)
+            {
+                for (int i = 0; i < n; i++) ckV[i] = a[i] + b[i];
+                int sup2; bool any = InitVector(ckV, w, out sup2);
+                float[] dn2 = DenFor(w, iters, weight);
+                if (any) RunDenseVector(dn2, iters, weight, ckV2);
+                else Array.Clear(ckV2, 0, n);
+                BandCheckReport("needed", n, CountDiff(outp, ckV2, n, need, count));
+            }
+            return true;
+        }
+
+        // ---------------------------------------------------------------- band self-check
+        // Due on the 3rd band call and then every 600th, the first 8 times, per blur. The band
+        // result is compared with the plain loops on the same input.
+        int bandChecks, bandSince;
+        float[] ckS, ckS2; Vector3[] ckV, ckV2;
+        float ckLargest;
+
+        bool BandCheckDue()
+        {
+            if (bandChecks >= 8) return false;
+            if (++bandSince < (bandChecks == 0 ? 3 : 600)) return false;
+            return true;
+        }
+
+        void BandCheckReport(string kind, int n, int bad)
+        {
+            bandSince = 0; bandChecks++;
+            FieldDiag.Check("[SoftBody] pass2 check 'field blur band " + kind + "': " + bad + " of " + n
+                + " differ (largest " + ckLargest.ToString("G6", System.Globalization.CultureInfo.InvariantCulture) + " m)");
+            if (bandChecks >= 8) { ckS = ckS2 = null; ckV = ckV2 = null; }
+        }
+
+        // values that differ (-0 equals +0, two NaNs count as the same); idx null = all nodes
+        int CountDiff(Vector3[] a, Vector3[] b, int n, int[] idx, int cnt)
+        {
+            int bad = 0; ckLargest = 0f;
+            int m = idx == null ? n : cnt;
+            for (int t = 0; t < m; t++)
+            {
+                int i = idx == null ? t : idx[t];
+                if (Gap(a[i].x, b[i].x) | Gap(a[i].y, b[i].y) | Gap(a[i].z, b[i].z)) bad++;
+            }
+            return bad;
+        }
+
+        int CountDiff(float[] a, float[] b, int n, int[] idx, int cnt)
+        {
+            int bad = 0; ckLargest = 0f;
+            for (int i = 0; i < n; i++) if (Gap(a[i], b[i])) bad++;
+            return bad;
+        }
+
+        bool Gap(float a, float b)
+        {
+            if (a == b || (float.IsNaN(a) && float.IsNaN(b))) return false;
+            float d = Math.Abs(a - b);
+            if (float.IsNaN(d)) d = float.PositiveInfinity;
+            if (d > ckLargest) ckLargest = d;
+            return true;
         }
 
         void VectorPass(int pass, int lo, int hi)

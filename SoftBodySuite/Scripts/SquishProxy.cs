@@ -72,19 +72,27 @@ namespace SoftBodySuite.Squish
         // that has reached or crossed its garment shell is pushed back inside. Because it
         // runs on the array that becomes the rendered mesh, nothing downstream can re-open
         // a poke-through, and it does not care how well the cloth tracks the body.
-        class ClipTarget
+        public class ClipTarget
         {
             public SkinnedMeshRenderer smr;
             public readonly SkinCheck skin = new SkinCheck();   // does Unity skin smr (see ProxyScale)
             public Mesh bake;                       // reused garment bake
             public MeshFilter follow;               // a deformer's display copy, if one drives it
+            public string followName;               // that copy's object name, built once
             public Vector3[] gv, gn;                // garment verts / normals (current frame)
             public int[] gt;                        // garment triangles
-            public int[] bV, bA, bB, bC;            // body vert -> garment tri verts
+            public int[] bV, bG, bA, bB, bC;        // body vert (and its weld group) -> garment tri verts
             public float[] bwA, bwB, bwC, bW;       // barycentric + guard weight (paint * rim fade)
             public float[] bRest;                   // signed distance at bind time (the fit to preserve)
+            public int[] need;                      // the garment verts the bindings read, ascending
             public bool bound;                      // bindings computed (binding is amortised)
             public int pen; public float penMax;    // measured penetration this window
+            // what the garment's last bake was made from: a bake is repeated only when it changed
+            public bool bakeValid; public Mesh bakedMesh;
+            public Transform[] bones; public Matrix4x4[] boneM; public Matrix4x4 rendM; public float[] shapeW;
+            public int bonesAge;
+            // gv and gn hold the bake as of lastM; the next refresh may be skipped if that still stands
+            public bool gvValid; public Matrix4x4 lastM;
         }
         readonly List<Vector3> clipScratch = new List<Vector3>();
         readonly List<ClipTarget> clipTargets = new List<ClipTarget>();
@@ -94,9 +102,13 @@ namespace SoftBodySuite.Squish
         public static SquishSettings settingsRef;   // plugin-global settings (clip guard options)
         public static SquishConfig configRef;
         GameObject avatarRef;
-        Vector3[] clipPush, clipPrev, clipTmp;      // per-frame correction (+ last frame, rate limit)
-        float[] clipNear;                           // nearest bound garment distance per vert
-        int[][] clipAdj;                            // weld-group adjacency (correction smoothing)
+        ClipCore clipCore;                          // the correction state (see ClipCore)
+        bool clipDirty = true;                      // the state restarts from nothing on the next frame
+        int[] clipAdjStart, clipAdjNb;              // weld-group adjacency (correction smoothing)
+        int[] clipMemStart, clipMemIdx;             // weld group -> its mesh vertices
+        readonly List<ClipTarget> clipElig = new List<ClipTarget>();   // garments with bindings this frame
+        readonly List<bool> clipOk = new List<bool>();                 // ...and whether each one refreshed
+        List<int>[] clipAdjFor;                     // the weld map that adjacency was built from
 
         public bool Alive { get { return smr != null && go != null; } }
         public int VertexCount { get { return bakedVerts != null ? bakedVerts.Length : 0; } }
@@ -175,6 +187,7 @@ namespace SoftBodySuite.Squish
                 sims.Add(s);
             }
             ResolveColliderMeshes(avatar);
+            BuildTouched();
         }
 
         public void ResolveRegionRefs(SquishSim s, GameObject avatar, Animator anim)
@@ -233,6 +246,58 @@ namespace SoftBodySuite.Squish
         // MeshColliderCloud): no per-frame baking. When the collider is the region's OWN
         // mesh, painted vertices are excluded so the region doesn't collide with itself:
         // hands (same mesh) still squish the chest.
+        // scratch for the per-frame region scans (a copy of each region's paint lists)
+        readonly List<Vector4> regBoundsL = new List<Vector4>();
+        int[] scanVi; float[] scanW; bool[] scanMark;
+
+        void CopyPaint(SquishRegion reg)
+        {
+            int cv = reg.vertIndex.Count > reg.weight.Count ? reg.vertIndex.Count : reg.weight.Count;
+            if (scanVi == null || scanVi.Length < cv) { scanVi = new int[cv + 256]; scanW = new float[cv + 256]; }
+            reg.vertIndex.CopyTo(scanVi);
+            reg.weight.CopyTo(scanW, 0);
+        }
+
+        // how many different vertices the regions paint above the self-collider cut (what the
+        // cloud's build was made against); the set itself is only made when a build needs it
+        int CountSelfExcluded()
+        {
+            if (scanMark == null || scanMark.Length < bakedVerts.Length) scanMark = new bool[bakedVerts.Length];
+            int count = 0; bool outside = false;
+            for (int r = 0; r < cfg.regions.Count && !outside; r++)
+            {
+                SquishRegion reg = cfg.regions[r].squish;
+                CopyPaint(reg);
+                for (int v = 0; v < reg.vertIndex.Count; v++)
+                {
+                    if (scanW[v] <= 0.15f) continue;
+                    int vi = scanVi[v];
+                    if (vi < 0 || vi >= scanMark.Length) { outside = true; break; }
+                    if (!scanMark[vi]) { scanMark[vi] = true; count++; }
+                }
+            }
+            for (int r = 0; r < cfg.regions.Count; r++)
+            {
+                SquishRegion reg = cfg.regions[r].squish;
+                CopyPaint(reg);
+                for (int v = 0; v < reg.vertIndex.Count; v++)
+                {
+                    int vi = scanVi[v];
+                    if (vi >= 0 && vi < scanMark.Length) scanMark[vi] = false;
+                }
+            }
+            return outside ? SelfExcludeSet().Count : count;
+        }
+
+        HashSet<int> SelfExcludeSet()
+        {
+            HashSet<int> set = new HashSet<int>();
+            for (int r = 0; r < cfg.regions.Count; r++)
+                for (int v = 0; v < cfg.regions[r].squish.vertIndex.Count; v++)
+                    if (cfg.regions[r].squish.weight[v] > 0.15f) set.Add(cfg.regions[r].squish.vertIndex[v]);
+            return set;
+        }
+
         void UpdateColliderClouds()
         {
             if (colMeshSmr.Count == 0) return;
@@ -241,43 +306,46 @@ namespace SoftBodySuite.Squish
 
             // bounding spheres of the painted regions (proxy-local): only discs near these
             // stay active, so far-away body parts cost nothing
-            List<Vector4> regBounds = new List<Vector4>();
+            List<Vector4> regBounds = regBoundsL;
+            regBounds.Clear();
+            int nbv = bakedVerts.Length;
             for (int r = 0; r < cfg.regions.Count; r++)
             {
                 SquishRegion reg = cfg.regions[r].squish;
                 if (!reg.enabled || reg.vertIndex.Count == 0) continue;
-                Vector3 cen = Vector3.zero; int cnt = 0;
-                for (int v = 0; v < reg.vertIndex.Count; v++)
+                CopyPaint(reg);
+                int cv = reg.vertIndex.Count;
+                float sx = 0f, sy = 0f, sz = 0f; int cnt = 0;
+                for (int v = 0; v < cv; v++)
                 {
-                    int vi = reg.vertIndex[v];
-                    if (vi < bakedVerts.Length && reg.weight[v] > 0.05f) { cen += bakedVerts[vi]; cnt++; }
+                    int vi = scanVi[v];
+                    if (vi < nbv && scanW[v] > 0.05f) { Vector3 b = bakedVerts[vi]; sx = sx + b.x; sy = sy + b.y; sz = sz + b.z; cnt++; }
                 }
                 if (cnt == 0) continue;
-                cen /= cnt;
+                float cx = sx / cnt, cy = sy / cnt, cz = sz / cnt;
                 float rr = 0f;
-                for (int v = 0; v < reg.vertIndex.Count; v++)
+                for (int v = 0; v < cv; v++)
                 {
-                    int vi = reg.vertIndex[v];
-                    if (vi < bakedVerts.Length && reg.weight[v] > 0.05f)
-                    { float d = (bakedVerts[vi] - cen).sqrMagnitude; if (d > rr) rr = d; }
+                    int vi = scanVi[v];
+                    if (vi < nbv && scanW[v] > 0.05f)
+                    {
+                        Vector3 b = bakedVerts[vi];
+                        float dx = b.x - cx, dy = b.y - cy, dz = b.z - cz;
+                        float d = dx * dx + dy * dy + dz * dz;
+                        if (d > rr) rr = d;
+                    }
                 }
-                regBounds.Add(new Vector4(cen.x, cen.y, cen.z, Mathf.Sqrt(rr) + 0.14f));   // slack >= the sleep gate's pre-wake margin
+                regBounds.Add(new Vector4(cx, cy, cz, Mathf.Sqrt(rr) + 0.14f));   // slack >= the sleep gate's pre-wake margin
             }
 
-            HashSet<int> selfExclude = null;
+            int selfCount = -1;
             foreach (KeyValuePair<string, SkinnedMeshRenderer> kv in colMeshSmr)
             {
                 SkinnedMeshRenderer csmr = kv.Value;
                 bool all = kv.Key == "*";
                 if (csmr == null && !all) continue;
                 bool self = all || ReferenceEquals(csmr, smr);
-                if (self && selfExclude == null)
-                {
-                    selfExclude = new HashSet<int>();
-                    for (int r = 0; r < cfg.regions.Count; r++)
-                        for (int v = 0; v < cfg.regions[r].squish.vertIndex.Count; v++)
-                            if (cfg.regions[r].squish.weight[v] > 0.15f) selfExclude.Add(cfg.regions[r].squish.vertIndex[v]);
-                }
+                if (self && selfCount < 0) selfCount = CountSelfExcluded();
 
                 MeshColliderCloud cloud;
                 if (!colMeshCloud.TryGetValue(kv.Key, out cloud)) { cloud = new MeshColliderCloud(); colMeshCloud[kv.Key] = cloud; }
@@ -290,9 +358,10 @@ namespace SoftBodySuite.Squish
                             rad = cfg.regions[r].squish.colliders[c].radius;
                 cloud.radius = rad;
 
-                int excluded = self && selfExclude != null ? selfExclude.Count : 0;
+                int excluded = self && selfCount >= 0 ? selfCount : 0;
                 if (!cloud.HasBuild(excluded))
                 {
+                    HashSet<int> selfExclude = self ? SelfExcludeSet() : null;
                     List<Vector3> regionWorld = new List<Vector3>();
                     for (int r = 0; r < cfg.regions.Count; r++)
                     {
@@ -305,7 +374,7 @@ namespace SoftBodySuite.Squish
                         }
                     }
                     if (all) cloud.BuildFromSkinMulti(allColSmrs, smr, selfExclude, regionWorld);
-                    else cloud.BuildFromSkin(csmr, self ? selfExclude : null, regionWorld);
+                    else cloud.BuildFromSkin(csmr, selfExclude, regionWorld);
                     Debug.Log("[Squish] built " + (all ? "(all meshes)" : kv.Key) + " capsule colliders");
                 }
                 cloud.UpdateFrame(tr, regBounds);
@@ -684,6 +753,42 @@ namespace SoftBodySuite.Squish
                     sims[r].pendingBlewUp = false;
                     Debug.LogWarning("[Squish] region '" + sims[r].cfg.name + "' destabilised (NaN/huge offset): state reset");
                 }
+            PollChecks();
+        }
+
+        // self-check results are written by whichever thread ran the sim and logged here
+        void PollChecks()
+        {
+            for (int r = 0; r < sims.Count; r++)
+            {
+                string m = sims[r].p2Log;
+                if (m == null) continue;
+                sims[r].p2Log = null;
+                string[] lines = m.Split(new char[] { (char)10 });
+                for (int i = 0; i < lines.Length; i++) SoftBodySuite.Field.FieldDiag.Check(lines[i]);
+            }
+        }
+
+        // The mesh vertices the sims can move, in index order. Their displacement is zero
+        // everywhere else, so clearing, scaling and adding it only needs these.
+        int[] touchIdx;
+
+        void BuildTouched()
+        {
+            CollectAsync();
+            int nv = bakedVerts != null ? bakedVerts.Length : 0;
+            bool[] mark = new bool[nv];
+            for (int r = 0; r < sims.Count; r++) sims[r].MarkMembers(mark);
+            int c = 0;
+            for (int v = 0; v < nv; v++) if (mark[v]) c++;
+            touchIdx = new int[c];
+            c = 0;
+            for (int v = 0; v < nv; v++) if (mark[v]) touchIdx[c++] = v;
+            // whatever the old set left in the displacement arrays is dropped with it
+            if (disp != null) System.Array.Clear(disp, 0, disp.Length);
+            if (heldDisp != null) System.Array.Clear(heldDisp, 0, heldDisp.Length);
+            if (heldPrev != null) System.Array.Clear(heldPrev, 0, heldPrev.Length);
+            if (asyncOut != null) System.Array.Clear(asyncOut, 0, asyncOut.Length);
         }
 
         void AsyncJob(object state)
@@ -697,8 +802,7 @@ namespace SoftBodySuite.Squish
                     if (sim.cfg == null || !sim.cfg.enabled) continue;
                     if (asyncAwake != null && r < asyncAwake.Length && asyncAwake[r])
                     {
-                        for (int s2 = 0; s2 < asyncSubsteps; s2++)
-                            sim.StepDynamics(asyncBaked, asyncNormals, sdt, asyncLocalDown, null);
+                        sim.StepDynamicsMulti(asyncBaked, asyncNormals, sdt, asyncSubsteps, asyncLocalDown);
                         sim.FieldAndWrite(asyncBaked, asyncNormals, asyncOut, asyncPdt, sims, null);
                     }
                     else sim.SleepFrame(asyncOut, asyncPdt);
@@ -941,7 +1045,9 @@ namespace SoftBodySuite.Squish
         {
             msBake = Mathf.Lerp(msBake, (float)swDbg.Elapsed.TotalMilliseconds, 0.08f);
             swDbg.Restart();
-            System.Array.Clear(disp, 0, disp.Length);
+            if (touchIdx == null) BuildTouched();
+            int[] touch = touchIdx;
+            for (int t = 0; t < touch.Length; t++) disp[touch[t]] = Vector3.zero;
 
             frameFlip = !frameFlip;
             bool useAsync = asyncSim && !debugDraw && !asyncBroken && simEnabled;
@@ -971,8 +1077,8 @@ namespace SoftBodySuite.Squish
                 if (asyncBaked == null || asyncBaked.Length != bakedVerts.Length)
                 { asyncBaked = new Vector3[bakedVerts.Length]; asyncNormals = new Vector3[bakedVerts.Length]; }
                 if (asyncOut == null || asyncOut.Length != disp.Length) asyncOut = new Vector3[disp.Length];
-                System.Array.Copy(bakedVerts, asyncBaked, bakedVerts.Length);
-                System.Array.Copy(bakedNormals, asyncNormals, bakedNormals.Length);
+                // the worker only reads the vertices the regions use
+                for (int t = 0; t < touch.Length; t++) { int v = touch[t]; asyncBaked[v] = bakedVerts[v]; asyncNormals[v] = bakedNormals[v]; }
                 if (asyncAwake == null || asyncAwake.Length != sims.Count) asyncAwake = new bool[sims.Count];
                 for (int r = 0; r < sims.Count; r++)
                 {
@@ -982,7 +1088,7 @@ namespace SoftBodySuite.Squish
                 }
                 asyncPdt = hrAny ? Mathf.Min(dt * 2f, 0.05f) : dt;   // spans the held frame
                 asyncLocalDown = aDown; asyncSubsteps = substeps;
-                System.Array.Clear(asyncOut, 0, asyncOut.Length);
+                for (int t = 0; t < touch.Length; t++) asyncOut[touch[t]] = Vector3.zero;
                 asyncDone.Reset(); asyncKicked = true;
                 System.Threading.ThreadPool.QueueUserWorkItem(AsyncJob);
                 asyncDone: ;
@@ -1010,8 +1116,7 @@ namespace SoftBodySuite.Squish
                     sim.CaptureFrameInputs(go.transform);
                     if (debugDraw || sim.CheckAwake(bakedVerts, go.transform, SimsAsList(), pdt))
                     {
-                        for (int s = 0; s < substeps; s++)
-                            sim.StepDynamics(bakedVerts, bakedNormals, sdt, localDown, go.transform);
+                        sim.StepDynamicsMulti(bakedVerts, bakedNormals, sdt, substeps, localDown);
                         sim.FieldAndWrite(bakedVerts, bakedNormals, disp, pdt, SimsAsList(), go.transform);
                     }
                     else sim.SleepFrame(disp, pdt);
@@ -1021,6 +1126,7 @@ namespace SoftBodySuite.Squish
                         Debug.LogWarning("[Squish] region '" + sim.cfg.name + "' destabilised (NaN/huge offset): state reset");
                     }
                 }
+                PollChecks();
                 if (heldDisp == null || heldDisp.Length != disp.Length) { heldDisp = new Vector3[disp.Length]; heldPrev = new Vector3[disp.Length]; }
                 if (heldPrev == null || heldPrev.Length != disp.Length) heldPrev = new Vector3[disp.Length];
                 if (halfRateLerp && heldValid)
@@ -1038,9 +1144,15 @@ namespace SoftBodySuite.Squish
             {
                 // overall jiggle strength (the held/lerp state above stays raw)
                 float js = SoftBodySuite.JiggleGlobal.strength;
-                if (js != 1f) for (int i = 0; i < disp.Length; i++) disp[i] *= js;
+                if (js != 1f)
+                    for (int t = 0; t < touch.Length; t++) { int v = touch[t]; Vector3 d = disp[v]; disp[v] = new Vector3(d.x * js, d.y * js, d.z * js); }
             }
-            for (int i = 0; i < bakedVerts.Length; i++) bakedVerts[i] += disp[i];
+            for (int t = 0; t < touch.Length; t++)
+            {
+                int v = touch[t];
+                Vector3 b = bakedVerts[v], d = disp[v];
+                bakedVerts[v] = new Vector3(b.x + d.x, b.y + d.y, b.z + d.z);
+            }
             // FINAL guarantee, on the very array that becomes the rendered body: the flesh
             // cannot cross the clothes covering it, no matter what any earlier stage did.
             dtLast = dt;
@@ -1407,6 +1519,7 @@ namespace SoftBodySuite.Squish
         public void RebuildSims(GameObject avatar, Animator anim)
         {
             if (!Alive || cfg == null) return;
+            CollectAsync();   // the worker must be done with the old sims
             sims.Clear();
             for (int r = 0; r < cfg.regions.Count; r++)
             {
@@ -1417,6 +1530,7 @@ namespace SoftBodySuite.Squish
                 sims.Add(s);
             }
             ResolveColliderMeshes(avatar);
+            BuildTouched();
         }
 
         // ---------- vertex welding (dupes along UV seams / hard edges) ----------
@@ -1464,7 +1578,7 @@ namespace SoftBodySuite.Squish
             for (int i = 0; i < clipTargets.Count; i++)
                 if (clipTargets[i].bake != null) { Object.Destroy(clipTargets[i].bake); clipTargets[i].bake = null; }
             clipTargets.Clear();
-            clipPrev = null;
+            clipDirty = true;   // the eased correction starts again from nothing
         }
 
         // Which meshes count as garments over this body: every other skinned mesh that is
@@ -1472,9 +1586,13 @@ namespace SoftBodySuite.Squish
         Bounds paintBoundsWorld;
         float[] clipPaint;      // max paint weight per body vert (weld-aware)
 
+        // Weld-group adjacency, flat: the neighbours of group g are clipAdjNb[clipAdjStart[g] ..
+        // clipAdjStart[g + 1]), in the order the triangles first named them. Built again when the
+        // weld map is (a new attach makes a new one).
         void EnsureClipAdj()
         {
-            if (clipAdj != null || display == null || weldMembers == null) return;
+            if (display == null || weldMembers == null) return;
+            if (clipAdjStart != null && ReferenceEquals(clipAdjFor, weldMembers)) return;
             int g = weldMembers.Length;
             List<int>[] adj = new List<int>[g];
             for (int i = 0; i < g; i++) adj[i] = new List<int>(6);
@@ -1486,8 +1604,26 @@ namespace SoftBodySuite.Squish
                 if (b != c && !adj[b].Contains(c)) { adj[b].Add(c); adj[c].Add(b); }
                 if (a != c && !adj[a].Contains(c)) { adj[a].Add(c); adj[c].Add(a); }
             }
-            clipAdj = new int[g][];
-            for (int i = 0; i < g; i++) clipAdj[i] = adj[i].ToArray();
+            int total = 0;
+            for (int i = 0; i < g; i++) total += adj[i].Count;
+            int[] start = new int[g + 1];
+            int[] nb = new int[total];
+            int at = 0;
+            for (int i = 0; i < g; i++)
+            {
+                start[i] = at;
+                List<int> l = adj[i];
+                for (int j = 0; j < l.Count; j++) nb[at++] = l[j];
+            }
+            start[g] = at;
+            // the mesh vertices of each weld group, flat as well
+            int[] ms = new int[g + 1];
+            int totalV = 0;
+            for (int i = 0; i < g; i++) { ms[i] = totalV; totalV += weldMembers[i].Count; }
+            ms[g] = totalV;
+            int[] mi = new int[totalV];
+            for (int i = 0; i < g; i++) { List<int> mem = weldMembers[i]; int b0 = ms[i]; for (int j = 0; j < mem.Count; j++) mi[b0 + j] = mem[j]; }
+            clipAdjStart = start; clipAdjNb = nb; clipMemStart = ms; clipMemIdx = mi; clipAdjFor = weldMembers;
         }
 
         // union paint weight per body vert, taken as the MAX over each weld group so seam
@@ -1542,46 +1678,124 @@ namespace SoftBodySuite.Squish
                 // against invisible alternates makes contradictory constraints (two skirts in
                 // different places both "containing" the same flesh) and shreds the body.
                 if (!r.enabled) continue;
+                string rn = r.name;
                 bool isBody = false;
                 if (configRef != null && configRef.meshes != null)
                     for (int m = 0; m < configRef.meshes.Count; m++)
                         if (configRef.meshes[m] != null && configRef.meshes[m].enabled &&
-                            configRef.meshes[m].mesh == r.name) { isBody = true; break; }
+                            configRef.meshes[m].mesh == rn) { isBody = true; break; }
                 if (isBody) continue;
                 // switched off for the guard in the garment list
-                if (settingsRef != null && !ClothRules.Guards(settingsRef.cloth, r.name)) continue;
+                if (settingsRef != null && !ClothRules.Guards(settingsRef.cloth, rn)) continue;
                 // any studio's body proxy lives on the mesh it deforms, and that's a body, not cloth
-                if (r.transform.Find(r.name + "_SquishProxy") != null ||
-                    r.transform.Find(r.name + "_JelloProxy") != null ||
-                    r.transform.Find(r.name + "_WobbleProxy") != null ||
-                    r.transform.Find(r.name + "_SoftBodyProxy") != null) continue;
+                if (r.transform.Find(rn + "_SquishProxy") != null ||
+                    r.transform.Find(rn + "_JelloProxy") != null ||
+                    r.transform.Find(rn + "_WobbleProxy") != null ||
+                    r.transform.Find(rn + "_SoftBodyProxy") != null) continue;
                 // cheap reject: nothing near the painted flesh (hair, shoes, props stay free)
                 if (!r.bounds.Intersects(paintBoundsWorld)) continue;
                 ClipTarget t = new ClipTarget();
                 t.smr = r; t.bake = new Mesh(); t.bake.MarkDynamic();
+                t.followName = rn + "_JelloFollow";
                 clipTargets.Add(t);
             }
         }
 
-        // Refresh a garment's current surface: prefer a deformer's display copy (so the guard
-        // measures against the cloth the viewer actually sees), else its own skinned bake.
-        // Everything is expressed in THIS proxy's local space.
-        bool RefreshClipTarget(ClipTarget t)
+        // the garment's deformer copy, when one is drawing it (looked up by a name kept
+        // with the target, so a frame without one costs a search and no string)
+        void ResolveClipFollow(ClipTarget t)
         {
-            if (t.smr == null || go == null) return false;
             if (t.follow == null)
             {
-                Transform ft = t.smr.transform.Find(t.smr.name + "_JelloFollow");
+                if (t.followName == null) t.followName = t.smr.name + "_JelloFollow";
+                Transform ft = t.smr.transform.Find(t.followName);
                 if (ft != null && ft.gameObject.activeSelf) t.follow = ft.GetComponent<MeshFilter>();
             }
             else if (t.follow.gameObject == null || !t.follow.gameObject.activeSelf) t.follow = null;
+        }
+
+        // garment bake space -> this proxy's local space (see ProxyScale)
+        Matrix4x4 ClipBakeMatrix(ClipTarget t, Transform space)
+        {
+            return go.transform.worldToLocalMatrix
+                * (ProxyScale.Scaled(ProxyScale.BakeScale(t.smr, space.lossyScale, t.skin)) ? ProxyScale.BakeToWorld(space) : space.localToWorldMatrix);
+        }
+
+        static bool SameMatrix(ref Matrix4x4 a, ref Matrix4x4 b)
+        {
+            return a.m00 == b.m00 && a.m01 == b.m01 && a.m02 == b.m02 && a.m03 == b.m03
+                && a.m10 == b.m10 && a.m11 == b.m11 && a.m12 == b.m12 && a.m13 == b.m13
+                && a.m20 == b.m20 && a.m21 == b.m21 && a.m22 == b.m22 && a.m23 == b.m23
+                && a.m30 == b.m30 && a.m31 == b.m31 && a.m32 == b.m32 && a.m33 == b.m33;
+        }
+
+        // True when a garment has to be baked again: its renderer, any of its bones or any
+        // blend shape weight is not bit for bit what it was at the last bake, or the mesh
+        // changed. A bake only reads those, so an unchanged set gives the same bake and the
+        // work on it is skipped. Reads the current state into the target either way.
+        static bool ClipBakeStale(ClipTarget t)
+        {
+            SkinnedMeshRenderer r = t.smr;
+            Mesh m = r.sharedMesh;
+            bool stale = !t.bakeValid || t.bake == null || m == null || m != t.bakedMesh;
+            if (t.bones == null || ++t.bonesAge >= 300)
+            {
+                t.bonesAge = 0;
+                Transform[] nb = r.bones;
+                bool same = t.bones != null && nb != null && nb.Length == t.bones.Length;
+                for (int i = 0; same && i < nb.Length; i++) if (!ReferenceEquals(nb[i], t.bones[i])) same = false;
+                if (!same)
+                {
+                    t.bones = nb;
+                    t.boneM = new Matrix4x4[nb != null ? nb.Length : 0];
+                    stale = true;
+                }
+            }
+            Matrix4x4 rm = r.transform.localToWorldMatrix;
+            if (!SameMatrix(ref rm, ref t.rendM)) { t.rendM = rm; stale = true; }
+            Transform[] bones = t.bones;
+            Matrix4x4[] bm = t.boneM;
+            if (bones != null)
+                for (int i = 0; i < bones.Length; i++)
+                {
+                    Transform b = bones[i];
+                    if (b == null) { stale = true; continue; }
+                    Matrix4x4 cur = b.localToWorldMatrix;
+                    if (!SameMatrix(ref cur, ref bm[i])) { bm[i] = cur; stale = true; }
+                }
+            int bc = m != null ? m.blendShapeCount : 0;
+            if (bc > 128) stale = true;   // too many to watch cheaply: bake every frame
+            else if (bc > 0)
+            {
+                if (t.shapeW == null || t.shapeW.Length != bc) { t.shapeW = new float[bc]; stale = true; }
+                for (int i = 0; i < bc; i++)
+                {
+                    float w = r.GetBlendShapeWeight(i);
+                    if (w != t.shapeW[i]) { t.shapeW[i] = w; stale = true; }
+                }
+            }
+            t.bakedMesh = m;
+            t.bakeValid = true;
+            return stale;
+        }
+
+        // Refresh a garment's current surface: prefer a deformer's display copy (so the guard
+        // measures against the cloth the viewer actually sees), else its own skinned bake.
+        // Everything is expressed in THIS proxy's local space. This is the whole-garment
+        // version the binder needs; the per frame one below reads only what the bindings use.
+        bool RefreshClipTarget(ClipTarget t)
+        {
+            if (t.smr == null || go == null) return false;
+            ResolveClipFollow(t);
 
             Mesh src;
             Transform space;
-            if (t.follow != null && t.follow.sharedMesh != null)
+            bool followed = t.follow != null && t.follow.sharedMesh != null;
+            if (followed)
             { src = t.follow.sharedMesh; space = t.follow.transform; }
             else
             {
+                ClipBakeStale(t);   // notes the state this bake is made from
                 t.smr.BakeMesh(t.bake);
                 src = t.bake; space = t.smr.transform;
             }
@@ -1592,49 +1806,290 @@ namespace SoftBodySuite.Squish
             // a garment's own bake is world sized when it is scaled and skinned; a jell-o
             // follower's mesh is drawn by a transform that is already unscaled. An unskinned
             // garment's bake and follower are both in mesh space: the full matrix.
-            Matrix4x4 M = go.transform.worldToLocalMatrix
-                * (ProxyScale.Scaled(ProxyScale.BakeScale(t.smr, space.lossyScale, t.skin)) ? ProxyScale.BakeToWorld(space) : space.localToWorldMatrix);
+            Matrix4x4 M = ClipBakeMatrix(t, space);
             for (int i = 0; i < n; i++) t.gv[i] = M.MultiplyPoint3x4(clipScratch[i]);
             src.GetNormals(clipScratch);
             if (clipScratch.Count == n) for (int i = 0; i < n; i++) t.gn[i] = M.MultiplyVector(clipScratch[i]);
             if (t.gt == null || t.gt.Length == 0) t.gt = src.triangles;
+            t.lastM = M; t.gvValid = !followed;
             return true;
         }
 
+        // Every frame: the garment verts and normals the bindings read, and nothing else
+        // (a binding names three verts of a garment of tens of thousands). A bake is skipped
+        // when nothing it reads has moved, and the whole step when the matrix is the same too.
+        bool RefreshClipTargetFast(ClipTarget t)
+        {
+            if (t.smr == null || go == null) return false;
+            ResolveClipFollow(t);
+
+            Mesh src;
+            Transform space;
+            bool baked = false;
+            bool followed = t.follow != null && t.follow.sharedMesh != null;
+            if (followed)
+            { src = t.follow.sharedMesh; space = t.follow.transform; }
+            else
+            {
+                baked = ClipBakeStale(t);
+                if (baked) t.smr.BakeMesh(t.bake);
+                src = t.bake; space = t.smr.transform;
+            }
+            Matrix4x4 M = ClipBakeMatrix(t, space);
+            if (!followed && !baked && t.gvValid && t.need != null && SameMatrix(ref M, ref t.lastM)) return true;
+            src.GetVertices(clipScratch);
+            int n = clipScratch.Count;
+            if (n < 3) return false;
+            if (t.gv == null || t.gv.Length != n || t.need == null)
+            {
+                // the mesh is not the one that was bound (outfit swapped): the caller rebinds
+                t.gv = new Vector3[n]; t.gn = new Vector3[n]; t.bV = null; t.need = null; t.gvValid = false;
+                return true;
+            }
+            ClipCore.XformPoints(t.need, clipScratch, ref M, t.gv);
+            src.GetNormals(clipScratch);
+            if (clipScratch.Count == n) ClipCore.XformVectors(t.need, clipScratch, ref M, t.gn);
+            t.lastM = M; t.gvValid = !followed;
+            return true;
+        }
+
+        // The refresh as it was before it learned to read only what is bound: a fresh bake
+        // into a mesh of its own, the whole garment, into arrays given. For the self-check.
+        bool RefreshClipTargetRef(ClipTarget t, Mesh bakeMesh, Vector3[] outV, Vector3[] outN)
+        {
+            if (t.smr == null || go == null) return false;
+            Mesh src;
+            Transform space;
+            if (t.follow != null && t.follow.sharedMesh != null)
+            { src = t.follow.sharedMesh; space = t.follow.transform; }
+            else
+            {
+                t.smr.BakeMesh(bakeMesh);
+                src = bakeMesh; space = t.smr.transform;
+            }
+            src.GetVertices(clipScratch);
+            int n = clipScratch.Count;
+            if (n < 3 || outV.Length != n) return false;
+            Matrix4x4 M = go.transform.worldToLocalMatrix
+                * (ProxyScale.Scaled(ProxyScale.BakeScale(t.smr, space.lossyScale, t.skin)) ? ProxyScale.BakeToWorld(space) : space.localToWorldMatrix);
+            for (int i = 0; i < n; i++) outV[i] = M.MultiplyPoint3x4(clipScratch[i]);
+            src.GetNormals(clipScratch);
+            if (clipScratch.Count == n) for (int i = 0; i < n; i++) outN[i] = M.MultiplyVector(clipScratch[i]);
+            return true;
+        }
+
+        // ---- binding ----
+
+        // scratch the binder keeps between garments (a bind is one garment per frame)
+        long[] bindEdgeKey; int[] bindEdgeCnt;
+        int[] bindCellStart, bindCellTri, bindMark, bindTmpA, bindTmpB, bindTmpC;
+        float[] bindBox, bindCellBox;
+        Vector3[] bindRim;
+        int bindMarkGen;
+
         // Bind every painted body vertex to its nearest garment triangle (one-time, per
-        // garment). Spatial hash over garment tris; rim triangles fade out so the guard can't
+        // garment). Spatial grid over garment tris; rim triangles fade out so the guard can't
         // build a ridge at a hem.
         void BindClipTarget(ClipTarget t, float range, float rimFade)
         {
             if (!RefreshClipTarget(t) || t.gt.Length < 3) return;
+            long t0 = SoftBodySuite.Field.FieldDiag.Stamp();
+            if (!BuildClipBinding(t, t.gv, t.gn, t.gt, range, rimFade)) BuildClipBindingRef(t, t.gv, t.gn, t.gt, range, rimFade);
+            FinishClipBinding(t);
+            SoftBodySuite.Field.FieldDiag.MarkSince("m.clip bind", t0);
+            if (t.bV.Length > 0)
+                Debug.Log("[Squish] clip guard '" + smr.name + "' vs '" + t.smr.name + "': "
+                    + t.bV.Length + " body verts bound (range " + range.ToString("0.000") + " m"
+                    + (t.follow != null ? ", measuring the deformed cloth" : ", measuring the skinned cloth") + ")");
+        }
 
+        // what the per frame step wants besides the bindings: each bound vert's weld group,
+        // and the garment verts the bindings read
+        void FinishClipBinding(ClipTarget t)
+        {
+            int cnt = t.bV.Length;
+            t.bG = new int[cnt];
+            for (int k = 0; k < cnt; k++) t.bG[k] = weldOf[t.bV[k]];
+            int nv = t.gv.Length;
+            if (bindMark == null || bindMark.Length < nv) { bindMark = new int[nv]; bindMarkGen = 0; }
+            bindMarkGen++;
+            int[] mark = bindMark; int gen = bindMarkGen;
+            int uniq = 0;
+            for (int k = 0; k < cnt; k++)
+            {
+                int a = t.bA[k], b = t.bB[k], c = t.bC[k];
+                if (mark[a] != gen) { mark[a] = gen; uniq++; }
+                if (mark[b] != gen) { mark[b] = gen; uniq++; }
+                if (mark[c] != gen) { mark[c] = gen; uniq++; }
+            }
+            int[] need = new int[uniq];
+            int at = 0;
+            for (int i = 0; i < nv && at < uniq; i++) if (mark[i] == gen) need[at++] = i;   // ascending: reads walk the arrays in order
+            t.need = need;
+            t.bound = true;
+        }
+
+        // rest of one painted body vertex against its nearest triangle: the shared tail of
+        // both binders (the nearest-triangle search is the only part that differs)
+        // Returns false when the vertex is not bound.
+        bool ClipBindTail(ClipTarget t, Vector3[] gv, Vector3[] gn, int[] gt, int vi, Vector3 p, int bt, Vector3 bcp,
+            out Vector3 bar, out float restSd)
+        {
+            bar = Vector3.zero; restSd = 0f;
+            Vector3 a = gv[gt[bt]], b = gv[gt[bt + 1]], c3 = gv[gt[bt + 2]];
+            bar = Bary(bcp, a, b, c3);
+            Vector3 nRest = gn[gt[bt]] * bar.x + gn[gt[bt + 1]] * bar.y + gn[gt[bt + 2]] * bar.z;
+            float nrm2 = nRest.magnitude;
+            if (nrm2 < 1e-6f) return false;
+            nRest /= nrm2;
+            // ORIENTATION: a garment's stored normals may point at the body (modelled
+            // thickness, inner shells, flipped/mirrored normals). Canonicalize against the
+            // BODY's own outward normal so "+N" always means "out of the flesh", without
+            // this the constraint inverts and drags flesh INTO the cloth.
+            if (Vector3.Dot(nRest, bakedNormals[vi]) < 0f) nRest = -nRest;
+            restSd = Vector3.Dot(p - bcp, nRest);
+            // only guard flesh that rests INSIDE this garment; skin sitting outside the
+            // shell (next to a hem, through a cut-out) must stay free to move
+            if (restSd > -0.0002f) return false;
+            return true;
+        }
+
+        static void SetCellRange(int[] cx, int[] cy, int[] cz, int n, out int mnx, out int mny, out int mnz, out int mxx, out int mxy, out int mxz)
+        {
+            mnx = mny = mnz = int.MaxValue; mxx = mxy = mxz = int.MinValue;
+            for (int i = 0; i < n; i++)
+            {
+                if (cx[i] < mnx) mnx = cx[i]; if (cx[i] > mxx) mxx = cx[i];
+                if (cy[i] < mny) mny = cy[i]; if (cy[i] > mxy) mxy = cy[i];
+                if (cz[i] < mnz) mnz = cz[i]; if (cz[i] > mxz) mxz = cz[i];
+            }
+        }
+
+        // The binder with a dense grid for the triangles, a box test before the exact
+        // closest-point maths and a grid for the hem points. Picks the same triangle, weights
+        // and rest distance as the original search (BuildClipBindingRef) on the same input:
+        // the cells are the same cells walked in the same order, a triangle is only skipped
+        // when its box is farther away than the best so far, and the hem fade only needs the
+        // nearest hem point when one is closer than the fade distance. False if the garment
+        // is too spread out for a grid (the original search runs then).
+        bool BuildClipBinding(ClipTarget t, Vector3[] gv, Vector3[] gn, int[] gt, float range, float rimFade)
+        {
             float cell = Mathf.Max(0.01f, range);
-            Dictionary<long, List<int>> hash = new Dictionary<long, List<int>>();
-            for (int tri = 0; tri < t.gt.Length; tri += 3)
+            int nTri = gt.Length / 3;
+            if (nTri == 0) return false;
+            if (bindTmpA == null || bindTmpA.Length < nTri) { bindTmpA = new int[nTri]; bindTmpB = new int[nTri]; bindTmpC = new int[nTri]; }
+            int[] tcx = bindTmpA, tcy = bindTmpB, tcz = bindTmpC;
+            if (bindBox == null || bindBox.Length < nTri * 6) bindBox = new float[nTri * 6];
+            float[] box = bindBox;
+            for (int ti = 0; ti < nTri; ti++)
             {
-                Vector3 c = (t.gv[t.gt[tri]] + t.gv[t.gt[tri + 1]] + t.gv[t.gt[tri + 2]]) / 3f;
-                long k = Key(Mathf.FloorToInt(c.x / cell), Mathf.FloorToInt(c.y / cell), Mathf.FloorToInt(c.z / cell));
-                List<int> l; if (!hash.TryGetValue(k, out l)) { l = new List<int>(); hash[k] = l; }
-                l.Add(tri);
+                int tri = ti * 3;
+                Vector3 va = gv[gt[tri]], vb = gv[gt[tri + 1]], vc = gv[gt[tri + 2]];
+                Vector3 c = (va + vb + vc) / 3f;
+                tcx[ti] = Mathf.FloorToInt(c.x / cell); tcy[ti] = Mathf.FloorToInt(c.y / cell); tcz[ti] = Mathf.FloorToInt(c.z / cell);
+                int o = ti * 6;
+                box[o] = Mathf.Min(va.x, Mathf.Min(vb.x, vc.x)); box[o + 1] = Mathf.Max(va.x, Mathf.Max(vb.x, vc.x));
+                box[o + 2] = Mathf.Min(va.y, Mathf.Min(vb.y, vc.y)); box[o + 3] = Mathf.Max(va.y, Mathf.Max(vb.y, vc.y));
+                box[o + 4] = Mathf.Min(va.z, Mathf.Min(vb.z, vc.z)); box[o + 5] = Mathf.Max(va.z, Mathf.Max(vb.z, vc.z));
             }
-            // rim detection: an edge used by a single triangle is a boundary edge
-            Dictionary<long, int> edge = new Dictionary<long, int>();
-            for (int tri = 0; tri < t.gt.Length; tri += 3)
-                for (int e = 0; e < 3; e++)
-                {
-                    int v0 = t.gt[tri + e], v1 = t.gt[tri + (e + 1) % 3];
-                    long ek = v0 < v1 ? ((long)v0 << 32) | (uint)v1 : ((long)v1 << 32) | (uint)v0;
-                    int c2; edge.TryGetValue(ek, out c2); edge[ek] = c2 + 1;
-                }
-            List<Vector3> rimPts = new List<Vector3>();
+            int mnx, mny, mnz, mxx, mxy, mxz;
+            SetCellRange(tcx, tcy, tcz, nTri, out mnx, out mny, out mnz, out mxx, out mxy, out mxz);
+            long dimX = (long)mxx - mnx + 1, dimY = (long)mxy - mny + 1, dimZ = (long)mxz - mnz + 1;
+            if (dimX * dimY * dimZ > 4000000L) return false;
+            int nx = (int)dimX, ny = (int)dimY, nz = (int)dimZ;
+            int cells = nx * ny * nz;
+            if (bindCellStart == null || bindCellStart.Length < cells + 1) bindCellStart = new int[cells + 1];
+            if (bindCellTri == null || bindCellTri.Length < nTri) bindCellTri = new int[nTri];
+            int[] cstart = bindCellStart, ctri = bindCellTri;
+            System.Array.Clear(cstart, 0, cells + 1);
+            for (int ti = 0; ti < nTri; ti++) cstart[((tcx[ti] - mnx) * ny + (tcy[ti] - mny)) * nz + (tcz[ti] - mnz) + 1]++;
+            for (int i = 0; i < cells; i++) cstart[i + 1] += cstart[i];
+            // the box around every triangle of a cell, so a whole cell can be left out
+            if (bindCellBox == null || bindCellBox.Length < cells * 6) bindCellBox = new float[cells * 6];
+            float[] cbox = bindCellBox;
+            for (int i = 0; i < cells; i++)
             {
-                HashSet<int> rim = new HashSet<int>();
-                foreach (KeyValuePair<long, int> kv in edge)
-                    if (kv.Value == 1) { rim.Add((int)(kv.Key >> 32)); rim.Add((int)(kv.Key & 0xFFFFFFFF)); }
-                foreach (int rv in rim) if (rv >= 0 && rv < t.gv.Length) rimPts.Add(t.gv[rv]);
+                int o = i * 6;
+                cbox[o] = float.MaxValue; cbox[o + 1] = -float.MaxValue; cbox[o + 2] = float.MaxValue; cbox[o + 3] = -float.MaxValue; cbox[o + 4] = float.MaxValue; cbox[o + 5] = -float.MaxValue;
             }
-            float[] paint = clipPaint;
+            for (int ti = 0; ti < nTri; ti++)
+            {
+                int ci = ((tcx[ti] - mnx) * ny + (tcy[ti] - mny)) * nz + (tcz[ti] - mnz);
+                ctri[cstart[ci]++] = ti * 3;   // ascending tri order inside a cell, as the original lists had
+                int o = ci * 6, q = ti * 6;
+                if (box[q] < cbox[o]) cbox[o] = box[q]; if (box[q + 1] > cbox[o + 1]) cbox[o + 1] = box[q + 1];
+                if (box[q + 2] < cbox[o + 2]) cbox[o + 2] = box[q + 2]; if (box[q + 3] > cbox[o + 3]) cbox[o + 3] = box[q + 3];
+                if (box[q + 4] < cbox[o + 4]) cbox[o + 4] = box[q + 4]; if (box[q + 5] > cbox[o + 5]) cbox[o + 5] = box[q + 5];
+            }
+            for (int i = cells; i > 0; i--) cstart[i] = cstart[i - 1];
+            cstart[0] = 0;
 
+            // rim detection: an edge used by a single triangle is a boundary edge
+            int rimN = 0;
+            {
+                int cap = 1024;
+                while (cap < gt.Length * 2) cap <<= 1;
+                if (bindEdgeKey == null || bindEdgeKey.Length < cap) { bindEdgeKey = new long[cap]; bindEdgeCnt = new int[cap]; }
+                long[] ek = bindEdgeKey; int[] ec = bindEdgeCnt;
+                for (int i = 0; i < cap; i++) { ek[i] = -1L; ec[i] = 0; }
+                int mask = cap - 1;
+                for (int tri = 0; tri < gt.Length; tri += 3)
+                    for (int e = 0; e < 3; e++)
+                    {
+                        int v0 = gt[tri + e], v1 = gt[tri + (e + 1) % 3];
+                        long key = v0 < v1 ? ((long)v0 << 32) | (uint)v1 : ((long)v1 << 32) | (uint)v0;
+                        int s = (int)(((ulong)key * 11400714819323198485UL) >> 40) & mask;
+                        while (ek[s] != -1L && ek[s] != key) s = (s + 1) & mask;
+                        ek[s] = key; ec[s]++;
+                    }
+                int nv = gv.Length;
+                if (bindMark == null || bindMark.Length < nv) { bindMark = new int[nv]; bindMarkGen = 0; }
+                bindMarkGen++;
+                int[] mark = bindMark; int gen = bindMarkGen;
+                int rimCount = 0;
+                for (int i = 0; i < cap; i++)
+                {
+                    if (ek[i] == -1L || ec[i] != 1) continue;
+                    int r0 = (int)(ek[i] >> 32), r1 = (int)(ek[i] & 0xFFFFFFFF);
+                    if (r0 >= 0 && r0 < nv && mark[r0] != gen) { mark[r0] = gen; rimCount++; }
+                    if (r1 >= 0 && r1 < nv && mark[r1] != gen) { mark[r1] = gen; rimCount++; }
+                }
+                if (bindRim == null || bindRim.Length < rimCount) bindRim = new Vector3[rimCount];
+                for (int i = 0; i < nv && rimN < rimCount; i++) if (mark[i] == gen) bindRim[rimN++] = gv[i];
+            }
+            bool fade = rimFade > 0.0005f && rimN > 0;
+            // the hem points on a grid of cells a hair wider than the fade distance: anything
+            // outside the 27 cells around a point is farther than the fade, where the fade is 1
+            float rcell = rimFade * 1.001f;
+            int rnx = 0, rny = 0, rnz = 0, rmx = 0, rmy = 0, rmz = 0;
+            int[] rstart = null, rpt = null;
+            if (fade)
+            {
+                int[] rcx = new int[rimN], rcy = new int[rimN], rcz = new int[rimN];
+                for (int i = 0; i < rimN; i++)
+                {
+                    rcx[i] = Mathf.FloorToInt(bindRim[i].x / rcell); rcy[i] = Mathf.FloorToInt(bindRim[i].y / rcell); rcz[i] = Mathf.FloorToInt(bindRim[i].z / rcell);
+                }
+                int a0, a1, a2, b0, b1, b2;
+                SetCellRange(rcx, rcy, rcz, rimN, out a0, out a1, out a2, out b0, out b1, out b2);
+                rmx = a0; rmy = a1; rmz = a2;
+                long dx = (long)b0 - a0 + 1, dy = (long)b1 - a1 + 1, dz = (long)b2 - a2 + 1;
+                if (dx * dy * dz > 2000000L) fade = false;   // hem too spread for a grid: search the list below
+                else
+                {
+                    rnx = (int)dx; rny = (int)dy; rnz = (int)dz;
+                    int rc = rnx * rny * rnz;
+                    rstart = new int[rc + 1]; rpt = new int[rimN];
+                    for (int i = 0; i < rimN; i++) rstart[((rcx[i] - rmx) * rny + (rcy[i] - rmy)) * rnz + (rcz[i] - rmz) + 1]++;
+                    for (int i = 0; i < rc; i++) rstart[i + 1] += rstart[i];
+                    for (int i = 0; i < rimN; i++) { int ci = ((rcx[i] - rmx) * rny + (rcy[i] - rmy)) * rnz + (rcz[i] - rmz); rpt[rstart[ci]++] = i; }
+                    for (int i = rc; i > 0; i--) rstart[i] = rstart[i - 1];
+                    rstart[0] = 0;
+                }
+            }
+            bool fadeBrute = !fade && rimFade > 0.0005f && rimN > 0;
+
+            float[] paint = clipPaint;
             List<int> V = new List<int>(), A = new List<int>(), B = new List<int>(), C = new List<int>();
             List<float> WA = new List<float>(), WB = new List<float>(), WC = new List<float>(), GW = new List<float>();
             List<float> RS = new List<float>();
@@ -1648,6 +2103,140 @@ namespace SoftBodySuite.Squish
                 Vector3 p = bakedVerts[vi] - disp[vi];
                 int cx = Mathf.FloorToInt(p.x / cell), cy = Mathf.FloorToInt(p.y / cell), cz = Mathf.FloorToInt(p.z / cell);
                 float best = float.MaxValue; int bt = -1; Vector3 bcp = p;
+                int bestRank = int.MaxValue, bestJ = int.MaxValue;
+                // The original walked the 27 cells in order and kept the first triangle of the
+                // smallest distance. Here the centre cell goes first so the best is tight early
+                // and far cells drop out whole; a tie still goes to whoever came first in the
+                // original order (cell rank, then place in the cell).
+                for (int oi = 0; oi < 27; oi++)
+                {
+                    int rank = oi == 0 ? 13 : (oi <= 13 ? oi - 1 : oi);   // centre first, then the rest in order
+                    int dx = rank / 9 - 1, dy = (rank / 3) % 3 - 1, dz = rank % 3 - 1;
+                    int ix = cx + dx - mnx; if (ix < 0 || ix >= nx) continue;
+                    int iy = cy + dy - mny; if (iy < 0 || iy >= ny) continue;
+                    int iz = cz + dz - mnz; if (iz < 0 || iz >= nz) continue;
+                    int ci = (ix * ny + iy) * nz + iz;
+                    int j0 = cstart[ci], j1 = cstart[ci + 1];
+                    if (j0 == j1) continue;
+                    int co = ci * 6;
+                    float cex = p.x < cbox[co] ? cbox[co] - p.x : (p.x > cbox[co + 1] ? p.x - cbox[co + 1] : 0f);
+                    float cey = p.y < cbox[co + 2] ? cbox[co + 2] - p.y : (p.y > cbox[co + 3] ? p.y - cbox[co + 3] : 0f);
+                    float cez = p.z < cbox[co + 4] ? cbox[co + 4] - p.z : (p.z > cbox[co + 5] ? p.z - cbox[co + 5] : 0f);
+                    float clb = cex * cex + cey * cey + cez * cez;
+                    if (clb > best * 1.002f + 1e-9f) continue;
+                    for (int j = j0; j < j1; j++)
+                    {
+                        int tri = ctri[j];
+                        int o = (tri / 3) * 6;
+                        float ex = p.x < box[o] ? box[o] - p.x : (p.x > box[o + 1] ? p.x - box[o + 1] : 0f);
+                        float ey = p.y < box[o + 2] ? box[o + 2] - p.y : (p.y > box[o + 3] ? p.y - box[o + 3] : 0f);
+                        float ez = p.z < box[o + 4] ? box[o + 4] - p.z : (p.z > box[o + 5] ? p.z - box[o + 5] : 0f);
+                        float lb = ex * ex + ey * ey + ez * ez;
+                        if (lb > best * 1.002f + 1e-9f) continue;   // cannot beat the best so far
+                        Vector3 cp = ClosestOnTri(p, gv[gt[tri]], gv[gt[tri + 1]], gv[gt[tri + 2]]);
+                        float d = (p - cp).sqrMagnitude;
+                        if (d < best || (d == best && (rank < bestRank || (rank == bestRank && j < bestJ))))
+                        { best = d; bt = tri; bcp = cp; bestRank = rank; bestJ = j; }
+                    }
+                }
+                if (bt < 0 || best > r2) continue;
+                Vector3 bar; float restSd;
+                if (!ClipBindTail(t, gv, gn, gt, vi, p, bt, bcp, out bar, out restSd)) continue;
+
+                float w = paint[vi];
+                // rim fade: taper smoothly with distance to the garment's hem so the guard
+                // can't build a ridge where the cloth ends
+                if (fade)
+                {
+                    float dr2 = float.MaxValue;
+                    int hx = Mathf.FloorToInt(bcp.x / rcell) - rmx, hy = Mathf.FloorToInt(bcp.y / rcell) - rmy, hz = Mathf.FloorToInt(bcp.z / rcell) - rmz;
+                    for (int dx = -1; dx <= 1; dx++)
+                    {
+                        int ix = hx + dx; if (ix < 0 || ix >= rnx) continue;
+                        for (int dy = -1; dy <= 1; dy++)
+                        {
+                            int iy = hy + dy; if (iy < 0 || iy >= rny) continue;
+                            for (int dz = -1; dz <= 1; dz++)
+                            {
+                                int iz = hz + dz; if (iz < 0 || iz >= rnz) continue;
+                                int ci = (ix * rny + iy) * rnz + iz;
+                                for (int j = rstart[ci]; j < rstart[ci + 1]; j++)
+                                {
+                                    float dd = (bcp - bindRim[rpt[j]]).sqrMagnitude;
+                                    if (dd < dr2) dr2 = dd;
+                                }
+                            }
+                        }
+                    }
+                    if (dr2 != float.MaxValue)
+                    {
+                        float u = Mathf.Clamp01(Mathf.Sqrt(dr2) / rimFade);
+                        w *= u * u * (3f - 2f * u);
+                    }
+                }
+                else if (fadeBrute)
+                {
+                    float dr2 = float.MaxValue;
+                    for (int q = 0; q < rimN; q++)
+                    {
+                        float dd = (bcp - bindRim[q]).sqrMagnitude;
+                        if (dd < dr2) dr2 = dd;
+                    }
+                    float u = Mathf.Clamp01(Mathf.Sqrt(dr2) / rimFade);
+                    w *= u * u * (3f - 2f * u);
+                }
+                V.Add(vi); A.Add(gt[bt]); B.Add(gt[bt + 1]); C.Add(gt[bt + 2]);
+                WA.Add(bar.x); WB.Add(bar.y); WC.Add(bar.z); GW.Add(w); RS.Add(restSd);
+            }
+            t.bV = V.ToArray(); t.bA = A.ToArray(); t.bB = B.ToArray(); t.bC = C.ToArray();
+            t.bwA = WA.ToArray(); t.bwB = WB.ToArray(); t.bwC = WC.ToArray(); t.bW = GW.ToArray();
+            t.bRest = RS.ToArray();
+            return true;
+        }
+
+        // The original search, kept as it was: hash of triangle centres, every hem point
+        // tried for every vertex. Runs when a garment is too spread out for the grid, and as
+        // the reference the self-check binds against.
+        void BuildClipBindingRef(ClipTarget t, Vector3[] gv, Vector3[] gn, int[] gt, float range, float rimFade)
+        {
+            float cell = Mathf.Max(0.01f, range);
+            Dictionary<long, List<int>> hash = new Dictionary<long, List<int>>();
+            for (int tri = 0; tri < gt.Length; tri += 3)
+            {
+                Vector3 c = (gv[gt[tri]] + gv[gt[tri + 1]] + gv[gt[tri + 2]]) / 3f;
+                long k = Key(Mathf.FloorToInt(c.x / cell), Mathf.FloorToInt(c.y / cell), Mathf.FloorToInt(c.z / cell));
+                List<int> l; if (!hash.TryGetValue(k, out l)) { l = new List<int>(); hash[k] = l; }
+                l.Add(tri);
+            }
+            // rim detection: an edge used by a single triangle is a boundary edge
+            Dictionary<long, int> edge = new Dictionary<long, int>();
+            for (int tri = 0; tri < gt.Length; tri += 3)
+                for (int e = 0; e < 3; e++)
+                {
+                    int v0 = gt[tri + e], v1 = gt[tri + (e + 1) % 3];
+                    long ek = v0 < v1 ? ((long)v0 << 32) | (uint)v1 : ((long)v1 << 32) | (uint)v0;
+                    int c2; edge.TryGetValue(ek, out c2); edge[ek] = c2 + 1;
+                }
+            List<Vector3> rimPts = new List<Vector3>();
+            {
+                HashSet<int> rim = new HashSet<int>();
+                foreach (KeyValuePair<long, int> kv in edge)
+                    if (kv.Value == 1) { rim.Add((int)(kv.Key >> 32)); rim.Add((int)(kv.Key & 0xFFFFFFFF)); }
+                foreach (int rv in rim) if (rv >= 0 && rv < gv.Length) rimPts.Add(gv[rv]);
+            }
+            float[] paint = clipPaint;
+
+            List<int> V = new List<int>(), A = new List<int>(), B = new List<int>(), C = new List<int>();
+            List<float> WA = new List<float>(), WB = new List<float>(), WC = new List<float>(), GW = new List<float>();
+            List<float> RS = new List<float>();
+            float r2 = range * range;
+            for (int vi = 0; vi < bakedVerts.Length; vi++)
+            {
+                if (paint[vi] <= 0.02f) continue;
+                if (weldMembers[weldOf[vi]][0] != vi) continue;   // one binding per weld group
+                Vector3 p = bakedVerts[vi] - disp[vi];
+                int cx = Mathf.FloorToInt(p.x / cell), cy = Mathf.FloorToInt(p.y / cell), cz = Mathf.FloorToInt(p.z / cell);
+                float best = float.MaxValue; int bt = -1; Vector3 bcp = p;
                 for (int dx = -1; dx <= 1; dx++)
                     for (int dy = -1; dy <= 1; dy++)
                         for (int dz = -1; dz <= 1; dz++)
@@ -1657,31 +2246,16 @@ namespace SoftBodySuite.Squish
                             for (int j = 0; j < l.Count; j++)
                             {
                                 int tri = l[j];
-                                Vector3 cp = ClosestOnTri(p, t.gv[t.gt[tri]], t.gv[t.gt[tri + 1]], t.gv[t.gt[tri + 2]]);
+                                Vector3 cp = ClosestOnTri(p, gv[gt[tri]], gv[gt[tri + 1]], gv[gt[tri + 2]]);
                                 float d = (p - cp).sqrMagnitude;
                                 if (d < best) { best = d; bt = tri; bcp = cp; }
                             }
                         }
                 if (bt < 0 || best > r2) continue;
-                Vector3 a = t.gv[t.gt[bt]], b = t.gv[t.gt[bt + 1]], c3 = t.gv[t.gt[bt + 2]];
-                Vector3 bar = Bary(bcp, a, b, c3);
-                Vector3 nRest = t.gn[t.gt[bt]] * bar.x + t.gn[t.gt[bt + 1]] * bar.y + t.gn[t.gt[bt + 2]] * bar.z;
-                float nrm2 = nRest.magnitude;
-                if (nrm2 < 1e-6f) continue;
-                nRest /= nrm2;
-                // ORIENTATION: a garment's stored normals may point at the body (modelled
-                // thickness, inner shells, flipped/mirrored normals). Canonicalize against the
-                // BODY's own outward normal so "+N" always means "out of the flesh", without
-                // this the constraint inverts and drags flesh INTO the cloth.
-                if (Vector3.Dot(nRest, bakedNormals[vi]) < 0f) nRest = -nRest;
-                float restSd = Vector3.Dot(p - bcp, nRest);
-                // only guard flesh that rests INSIDE this garment; skin sitting outside the
-                // shell (next to a hem, through a cut-out) must stay free to move
-                if (restSd > -0.0002f) continue;
+                Vector3 bar; float restSd;
+                if (!ClipBindTail(t, gv, gn, gt, vi, p, bt, bcp, out bar, out restSd)) continue;
 
                 float w = paint[vi];
-                // rim fade: taper smoothly with distance to the garment's hem so the guard
-                // can't build a ridge where the cloth ends
                 if (rimFade > 0.0005f && rimPts.Count > 0)
                 {
                     float dr2 = float.MaxValue;
@@ -1693,17 +2267,12 @@ namespace SoftBodySuite.Squish
                     float u = Mathf.Clamp01(Mathf.Sqrt(dr2) / rimFade);
                     w *= u * u * (3f - 2f * u);
                 }
-                V.Add(vi); A.Add(t.gt[bt]); B.Add(t.gt[bt + 1]); C.Add(t.gt[bt + 2]);
+                V.Add(vi); A.Add(gt[bt]); B.Add(gt[bt + 1]); C.Add(gt[bt + 2]);
                 WA.Add(bar.x); WB.Add(bar.y); WC.Add(bar.z); GW.Add(w); RS.Add(restSd);
             }
             t.bV = V.ToArray(); t.bA = A.ToArray(); t.bB = B.ToArray(); t.bC = C.ToArray();
             t.bwA = WA.ToArray(); t.bwB = WB.ToArray(); t.bwC = WC.ToArray(); t.bW = GW.ToArray();
             t.bRest = RS.ToArray();
-            t.bound = true;
-            if (t.bV.Length > 0)
-                Debug.Log("[Squish] clip guard '" + smr.name + "' vs '" + t.smr.name + "': "
-                    + t.bV.Length + " body verts bound (range " + range.ToString("0.000") + " m"
-                    + (t.follow != null ? ", measuring the deformed cloth" : ", measuring the skinned cloth") + ")");
         }
 
         // The guarantee: push any body vertex that reached its garment shell back inside.
@@ -1714,14 +2283,20 @@ namespace SoftBodySuite.Squish
         public void RunClipGuard()
         {
             if (!Alive) return;
-            EnforceClipGuard();
-            display.SetVertices(bakedVerts);
+            long t0 = SoftBodySuite.Field.FieldDiag.Stamp();
+            bool changed = EnforceClipGuard();
+            long t1 = SoftBodySuite.Field.FieldDiag.Stamp();
+            // the body array only differs from the mesh the stage just wrote when the guard moved something
+            if (changed) display.SetVertices(bakedVerts);
+            SoftBodySuite.Field.FieldDiag.MarkSince("m.clip publish", t1);
+            SoftBodySuite.Field.FieldDiag.MarkSince("m.clip guard", t0);
         }
 
-        void EnforceClipGuard()
+        // true when it moved any body vertex
+        bool EnforceClipGuard()
         {
-            if (settingsRef == null || !settingsRef.cloth.guard.enabled) { if (clipBound) ClipGuardInvalidate(); return; }
-            if (bakedVerts == null || weldOf == null) return;
+            if (settingsRef == null || !settingsRef.cloth.guard.enabled) { if (clipBound) ClipGuardInvalidate(); return false; }
+            if (bakedVerts == null || weldOf == null) return false;
             float range = Mathf.Clamp(settingsRef.cloth.guard.range, 0.005f, 0.3f);
             float clear = Mathf.Clamp(settingsRef.cloth.guard.clearance, 0f, 0.05f);
             float strength = Mathf.Clamp01(settingsRef.cloth.guard.strength);
@@ -1747,98 +2322,526 @@ namespace SoftBodySuite.Squish
             for (int i = 0; i < clipTargets.Count; i++)
                 if (!clipTargets[i].bound) { BindClipTarget(clipTargets[i], range, rimFade); break; }
 
-            if (clipPush == null || clipPush.Length != bakedVerts.Length)
-            { clipPush = new Vector3[bakedVerts.Length]; clipPrev = new Vector3[bakedVerts.Length]; }
-            else System.Array.Clear(clipPush, 0, clipPush.Length);
-            if (clipPrev == null || clipPrev.Length != clipPush.Length) clipPrev = new Vector3[clipPush.Length];
-            bool any = false;
+            EnsureClipAdj();
+            if (clipMemStart == null) return false;
+            if (clipCore == null) clipCore = new ClipCore();
+            clipCore.Setup(weldMembers.Length, clipAdjStart, clipAdjNb, clipMemStart, clipMemIdx);
+            if (clipDirty) { clipCore.Clear(); clipDirty = false; }
             // a correction is a nudge, never a teleport: a few mm past the rest fit is all a
             // guard should ever need, and a large cap turns one bad binding into a spike
             float maxCorr = Mathf.Clamp(clear + 0.008f, 0.002f, 0.02f);
-            if (clipNear == null || clipNear.Length != bakedVerts.Length) clipNear = new float[bakedVerts.Length];
-            for (int i = 0; i < clipNear.Length; i++) clipNear[i] = float.MaxValue;
+            float rate = Mathf.Clamp01(12f * Mathf.Max(dtLast, 0.001f));
 
+            bool ckDue = false;
+            if (++clipCkTick >= 600)
+            {
+                clipCkTick = 0;
+                ckDue = SoftBodySuite.Field.FieldDiag.verbose && clipCkDone < 8 && clipTargets.Count > 0;
+            }
+            Vector3[] ckBody = null, ckPrev = null;
+            if (ckDue) ClipCheckBegin(out ckBody, out ckPrev);
+
+            long tr0 = 0, tp0 = 0; float msRefresh = 0f;
+            bool diag = SoftBodySuite.Field.FieldDiag.verbose;
+            clipElig.Clear(); clipOk.Clear();
             for (int ti = clipTargets.Count - 1; ti >= 0; ti--)
             {
                 ClipTarget t = clipTargets[ti];
                 if (t.smr == null) { clipTargets.RemoveAt(ti); continue; }
                 if (!t.bound || t.bV == null || t.bV.Length == 0) continue;
                 int hadVerts = t.gv != null ? t.gv.Length : 0;
-                if (!RefreshClipTarget(t)) continue;
-                if (t.gv.Length != hadVerts || t.bV == null) { ClipGuardInvalidate(); return; }   // outfit swapped
+                if (diag) tr0 = System.Diagnostics.Stopwatch.GetTimestamp();
+                bool ok = RefreshClipTargetFast(t);
+                if (diag) { tp0 = System.Diagnostics.Stopwatch.GetTimestamp(); msRefresh += (float)((tp0 - tr0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency); }
+                if (ok && (t.gv.Length != hadVerts || t.bV == null)) { ClipGuardInvalidate(); return false; }   // outfit swapped
+                clipElig.Add(t); clipOk.Add(ok);
+            }
+            long tp1 = SoftBodySuite.Field.FieldDiag.Stamp();
+            clipCore.Use(clipElig, clipOk);
+            clipCore.PushAll(bakedVerts, bakedNormals, clear, maxCorr, strength, debugDraw);
+            if (diag) SoftBodySuite.Field.FieldDiag.Mark("m.clip refresh", msRefresh);
+            SoftBodySuite.Field.FieldDiag.MarkSince("m.clip push", tp1);
+            long tf0 = SoftBodySuite.Field.FieldDiag.Stamp();
+            bool changed = clipCore.Finish(rate, bakedVerts);
+            SoftBodySuite.Field.FieldDiag.MarkSince("m.clip finish", tf0);
+            if (ckDue) ClipCheckEnd(ckBody, ckPrev, clear, maxCorr, strength, rate, changed);
+            return changed;
+        }
 
+        // ---- self-check: the guard as it was, run on copies of the same input ----
+
+        int clipCkTick, clipCkDone;
+
+        void ClipCheckBegin(out Vector3[] body, out Vector3[] prevByVert)
+        {
+            body = (Vector3[])bakedVerts.Clone();
+            // the eased corrections the way the original kept them: one slot per body vertex,
+            // at the first vertex of the weld group
+            prevByVert = new Vector3[bakedVerts.Length];
+            for (int g = 0; g < weldMembers.Length; g++) prevByVert[weldMembers[g][0]] = clipCore.prev[g];
+        }
+
+        static bool CkDiff(float a, float b, ref float largest)
+        {
+            if (a == b || (float.IsNaN(a) && float.IsNaN(b))) return false;
+            float d = Mathf.Abs(a - b);
+            if (d > largest || float.IsNaN(d)) largest = d;
+            return true;
+        }
+
+        void ClipCheckEnd(Vector3[] body, Vector3[] prev, float clear, float maxCorr, float strength, float rate, bool changedNew)
+        {
+            clipCkDone++;
+            Mesh ckMesh = new Mesh();
+            int nt = clipTargets.Count;
+            int nBind = 0; float bindLargest = 0f; int bindBad = 0;
+            int nGar = 0; float garLargest = 0f; int garBad = 0;
+            Vector3[][] rv = new Vector3[nt][], rn = new Vector3[nt][];
+            for (int ti = 0; ti < nt; ti++)
+            {
+                ClipTarget t = clipTargets[ti];
+                if (t.smr == null || !t.bound || t.bV == null || t.bV.Length == 0 || t.gv == null) continue;
+                rv[ti] = new Vector3[t.gv.Length]; rn[ti] = new Vector3[t.gv.Length];
+                if (!RefreshClipTargetRef(t, ckMesh, rv[ti], rn[ti])) { rv[ti] = null; continue; }
+                // the garment verts the bindings read, against the whole refresh
+                for (int j = 0; j < t.need.Length; j++)
+                {
+                    int i = t.need[j];
+                    nGar++;
+                    bool d = CkDiff(rv[ti][i].x, t.gv[i].x, ref garLargest) | CkDiff(rv[ti][i].y, t.gv[i].y, ref garLargest) | CkDiff(rv[ti][i].z, t.gv[i].z, ref garLargest)
+                           | CkDiff(rn[ti][i].x, t.gn[i].x, ref garLargest) | CkDiff(rn[ti][i].y, t.gn[i].y, ref garLargest) | CkDiff(rn[ti][i].z, t.gn[i].z, ref garLargest);
+                    if (d) garBad++;
+                }
+                // and the binder: the original search on the same garment gives the same bindings.
+                // The old search takes seconds per garment, so each round checks one garment.
+                if (ti != (clipCkDone - 1) % nt) continue;
+                float brange = Mathf.Clamp(settingsRef.cloth.guard.range, 0.005f, 0.3f), bfade = Mathf.Max(0f, settingsRef.cloth.guard.rimFade);
+                ClipTarget bn = new ClipTarget(), br = new ClipTarget();
+                if (!BuildClipBinding(bn, rv[ti], rn[ti], t.gt, brange, bfade)) BuildClipBindingRef(bn, rv[ti], rn[ti], t.gt, brange, bfade);
+                BuildClipBindingRef(br, rv[ti], rn[ti], t.gt, brange, bfade);
+                bool same = br.bV.Length == bn.bV.Length;
+                for (int k = 0; same && k < br.bV.Length; k++)
+                {
+                    nBind++;
+                    bool d = br.bV[k] != bn.bV[k] || br.bA[k] != bn.bA[k] || br.bB[k] != bn.bB[k] || br.bC[k] != bn.bC[k];
+                    d |= CkDiff(br.bwA[k], bn.bwA[k], ref bindLargest) | CkDiff(br.bwB[k], bn.bwB[k], ref bindLargest) | CkDiff(br.bwC[k], bn.bwC[k], ref bindLargest);
+                    d |= CkDiff(br.bW[k], bn.bW[k], ref bindLargest) | CkDiff(br.bRest[k], bn.bRest[k], ref bindLargest);
+                    if (d) bindBad++;
+                }
+                if (!same) { int mx = System.Math.Max(br.bV.Length, bn.bV.Length); bindBad += mx; nBind += mx; }
+            }
+            Object.Destroy(ckMesh);
+            string cult = "G6";
+            SoftBodySuite.Field.FieldDiag.Check("[SoftBody] pass2 check 'clip guard garment': " + garBad + " of " + nGar
+                + " differ (largest " + garLargest.ToString(cult, System.Globalization.CultureInfo.InvariantCulture) + " m)");
+            SoftBodySuite.Field.FieldDiag.Check("[SoftBody] pass2 check 'clip guard bind': " + bindBad + " of " + nBind
+                + " differ (largest " + bindLargest.ToString(cult, System.Globalization.CultureInfo.InvariantCulture) + ")");
+
+            // the push, smoothing, easing and scatter, the original way, on the garments just rebuilt
+            bool changedRef = EnforceClipGuardRef(body, prev, rv, clear, maxCorr, strength, rate);
+            float largest = 0f; int bad = 0;
+            for (int i = 0; i < body.Length; i++)
+            {
+                bool d = CkDiff(body[i].x, bakedVerts[i].x, ref largest) | CkDiff(body[i].y, bakedVerts[i].y, ref largest) | CkDiff(body[i].z, bakedVerts[i].z, ref largest);
+                if (d) bad++;
+            }
+            for (int g = 0; g < weldMembers.Length; g++)
+            {
+                Vector3 a = prev[weldMembers[g][0]], b = clipCore.prev[g];
+                if (CkDiff(a.x, b.x, ref largest) | CkDiff(a.y, b.y, ref largest) | CkDiff(a.z, b.z, ref largest)) bad++;
+            }
+            if (changedRef != changedNew) bad++;
+            SoftBodySuite.Field.FieldDiag.Check("[SoftBody] pass2 check 'clip guard push': " + bad + " of " + (body.Length + weldMembers.Length)
+                + " differ (largest " + largest.ToString(cult, System.Globalization.CultureInfo.InvariantCulture) + " m)");
+        }
+
+        // The correction pass as it stood before the sparse rewrite: whole-body arrays,
+        // every weld group visited. Works on the copies it is given. Returns what it moved.
+        bool EnforceClipGuardRef(Vector3[] body, Vector3[] prev, Vector3[][] gvs, float clear, float maxCorr, float strength, float rate)
+        {
+            int n = body.Length;
+            Vector3[] push = new Vector3[n], tmp = new Vector3[n];
+            float[] near = new float[n];
+            for (int i = 0; i < n; i++) near[i] = float.MaxValue;
+            bool any = false;
+            for (int ti = clipTargets.Count - 1; ti >= 0; ti--)
+            {
+                ClipTarget t = clipTargets[ti];
+                if (ti >= gvs.Length || gvs[ti] == null) continue;
+                Vector3[] gv = gvs[ti];
+                Vector3[] gn = t.gn;   // the normals were checked against a whole refresh above
                 for (int k = 0; k < t.bV.Length; k++)
                 {
                     int vi = t.bV[k];
                     int ia = t.bA[k], ib = t.bB[k], ic = t.bC[k];
-                    Vector3 P = t.gv[ia] * t.bwA[k] + t.gv[ib] * t.bwB[k] + t.gv[ic] * t.bwC[k];
-                    Vector3 N = t.gn[ia] * t.bwA[k] + t.gn[ib] * t.bwB[k] + t.gn[ic] * t.bwC[k];
+                    Vector3 P = gv[ia] * t.bwA[k] + gv[ib] * t.bwB[k] + gv[ic] * t.bwC[k];
+                    Vector3 N = gn[ia] * t.bwA[k] + gn[ib] * t.bwB[k] + gn[ic] * t.bwC[k];
                     float nm = N.magnitude;
                     if (nm < 1e-6f) continue;
                     N /= nm;
-                    // signed distance along the garment's outward normal, compared to the
-                    // RELATIONSHIP AT BIND TIME: the flesh may never come closer to the cloth
-                    // than it rested (minus an optional extra margin). At rest this is a no-op;
-                    // it only bites when a sim stage pushes the flesh toward/through the cloth.
-                    if (Vector3.Dot(N, bakedNormals[vi]) < 0f) N = -N;   // same canonicalisation as bind
-                    float sd = Vector3.Dot(bakedVerts[vi] - P, N);
+                    if (Vector3.Dot(N, bakedNormals[vi]) < 0f) N = -N;
+                    float sd = Vector3.Dot(body[vi] - P, N);
                     float limit = t.bRest[k] - clear;
                     if (sd <= limit) continue;
                     float depth = sd - limit;
-                    if (depth > t.penMax) t.penMax = depth;
-                    t.pen++;
-                    // CLAMP rather than abandon: an absolute give-up test switched the guard
-                    // off exactly when penetration was deepest, which popped
                     if (depth > maxCorr) depth = maxCorr;
-                    // the NEAREST garment governs this vertex. "Deepest push wins" let a
-                    // far-away layer override the one actually against the skin.
-                    float near = Mathf.Abs(t.bRest[k]);
-                    if (near >= clipNear[vi]) continue;
-                    clipNear[vi] = near;
-                    clipPush[vi] = N * (-depth * t.bW[k] * strength);
+                    float nr = Mathf.Abs(t.bRest[k]);
+                    if (nr >= near[vi]) continue;
+                    near[vi] = nr;
+                    push[vi] = N * (-depth * t.bW[k] * strength);
                     any = true;
                 }
             }
-            // smooth the correction field over the surface: independent per-vertex pushes
-            // read as pitting/spikes on a dense mesh
-            EnsureClipAdj();
-            if (clipAdj != null)
+            if (clipAdjStart != null)
             {
-                if (clipTmp == null || clipTmp.Length != clipPush.Length) clipTmp = new Vector3[clipPush.Length];
                 for (int pass = 0; pass < 2; pass++)
                 {
-                    for (int g = 0; g < clipAdj.Length; g++)
+                    for (int g = 0; g < weldMembers.Length; g++)
                     {
                         int rep = weldMembers[g][0];
-                        int[] nb = clipAdj[g];
-                        if (nb.Length < 2) { clipTmp[rep] = clipPush[rep]; continue; }
+                        int s0 = clipAdjStart[g], s1 = clipAdjStart[g + 1];
+                        if (s1 - s0 < 2) { tmp[rep] = push[rep]; continue; }
                         Vector3 avg = Vector3.zero;
-                        for (int j = 0; j < nb.Length; j++) avg += clipPush[weldMembers[nb[j]][0]];
-                        avg /= nb.Length;
-                        clipTmp[rep] = Vector3.Lerp(clipPush[rep], avg, 0.5f);
+                        for (int j = s0; j < s1; j++) avg += push[weldMembers[clipAdjNb[j]][0]];
+                        avg /= (s1 - s0);
+                        tmp[rep] = Vector3.Lerp(push[rep], avg, 0.5f);
                     }
-                    for (int g = 0; g < clipAdj.Length; g++)
-                    { int rep = weldMembers[g][0]; clipPush[rep] = clipTmp[rep]; }
+                    for (int g = 0; g < weldMembers.Length; g++)
+                    { int rep = weldMembers[g][0]; push[rep] = tmp[rep]; }
                 }
             }
-            // rate limit: ease each correction toward its target instead of snapping, so a
-            // vertex entering or leaving the guard can't pop for a frame
-            float rate = Mathf.Clamp01(12f * Mathf.Max(dtLast, 0.001f));
-            for (int i = 0; i < clipPush.Length; i++)
+            for (int i = 0; i < n; i++)
             {
-                if (clipPush[i].sqrMagnitude < 1e-12f && clipPrev[i].sqrMagnitude < 1e-12f) continue;
-                clipPrev[i] = Vector3.Lerp(clipPrev[i], clipPush[i], rate);
-                if (clipPrev[i].sqrMagnitude > 1e-12f) any = true;
+                if (push[i].sqrMagnitude < 1e-12f && prev[i].sqrMagnitude < 1e-12f) continue;
+                prev[i] = Vector3.Lerp(prev[i], push[i], rate);
+                if (prev[i].sqrMagnitude > 1e-12f) any = true;
             }
-            if (!any) return;
-            // scatter over weld groups so UV seams can't tear
+            if (!any) return false;
+            bool moved = false;
             for (int g = 0; g < weldMembers.Length; g++)
             {
                 List<int> mem = weldMembers[g];
                 if (mem.Count == 0) continue;
-                Vector3 d = clipPrev[mem[0]];
+                Vector3 d = prev[mem[0]];
                 if (d.sqrMagnitude < 1e-12f) continue;
-                for (int m = 0; m < mem.Count; m++) bakedVerts[mem[m]] += d;
+                moved = true;
+                for (int m = 0; m < mem.Count; m++) body[mem[m]] += d;
+            }
+            return moved;
+        }
+
+        // The guard's correction state and the passes over it, kept apart from the proxy so
+        // they can be run and timed on their own. Everything is indexed by weld group, and
+        // every pass visits only the groups that can hold a correction: the ones a bound
+        // vertex pushed, their neighbours, and the ones still easing back out.
+        public sealed class ClipCore
+        {
+            public int G;
+            public Vector3[] push, prev, tmp;   // this frame's push, the eased correction, scratch
+            int[] adjStart, adjNb;              // weld group -> neighbouring groups
+            int[] memStart, memIdx;             // weld group -> its mesh vertices
+            int[] mark; int gen;
+            int[] sList; int sCount;            // groups pushed this frame
+            int[] aList;                        // pushed groups plus the two rings the smoothing spreads them to
+            int[] actCur, actNext; int actCount;   // groups whose eased correction is still above the floor
+            bool anyPush;
+
+            // every binding of every garment, grouped by weld group and, inside a group, by
+            // how close the garment sat at bind time (the nearest garment that reaches the
+            // flesh is the one that governs it)
+            readonly List<ClipTarget> built = new List<ClipTarget>();
+            readonly List<int[]> builtBV = new List<int[]>();
+            int mCount;
+            int[] mSlot, mV, mG, mA, mB, mC;
+            float[] mWA, mWB, mWC, mW, mRest;
+            int[] runStart; int runCount;       // [runStart[r], runStart[r + 1]) = the bindings of one group
+            bool[] valid;                       // garment refreshed this frame
+            Vector3[][] slotGv, slotGn;
+            int[] penCnt; float[] penMax;
+
+            public void Setup(int groups, int[] start, int[] nb, int[] mStart, int[] mIdx)
+            {
+                if (push != null && groups == G && ReferenceEquals(start, adjStart) && ReferenceEquals(mStart, memStart)) return;
+                G = groups; adjStart = start; adjNb = nb; memStart = mStart; memIdx = mIdx;
+                push = new Vector3[G]; prev = new Vector3[G]; tmp = new Vector3[G];
+                mark = new int[G]; gen = 0;
+                sList = new int[G]; aList = new int[G]; actCur = new int[G]; actNext = new int[G];
+                runStart = null; built.Clear(); builtBV.Clear(); mCount = 0;
+                Clear();
+            }
+
+            public void Clear()
+            {
+                System.Array.Clear(push, 0, G);
+                System.Array.Clear(prev, 0, G);
+                sCount = 0; actCount = 0; anyPush = false;
+            }
+
+            // Hand over this frame's garments (those with bindings, in the order they are
+            // applied) and whether each refreshed. The merged binding list is made again only
+            // when the garments or their bindings are not the ones it was made from.
+            public void Use(List<ClipTarget> list, List<bool> ok)
+            {
+                bool same = runStart != null && list.Count == built.Count;
+                for (int i = 0; same && i < list.Count; i++)
+                    if (!ReferenceEquals(list[i], built[i]) || !ReferenceEquals(list[i].bV, builtBV[i])) same = false;
+                if (!same) Build(list);
+                for (int s = 0; s < list.Count; s++)
+                {
+                    valid[s] = ok[s];
+                    slotGv[s] = list[s].gv; slotGn[s] = list[s].gn;
+                }
+            }
+
+            void Build(List<ClipTarget> list)
+            {
+                built.Clear(); builtBV.Clear();
+                int total = 0;
+                for (int s = 0; s < list.Count; s++) { built.Add(list[s]); builtBV.Add(list[s].bV); total += list[s].bV.Length; }
+                int ns = list.Count;
+                valid = new bool[ns]; slotGv = new Vector3[ns][]; slotGn = new Vector3[ns][];
+                penCnt = new int[ns]; penMax = new float[ns];
+                mCount = total;
+                mSlot = new int[total]; mV = new int[total]; mG = new int[total]; mA = new int[total]; mB = new int[total]; mC = new int[total];
+                mWA = new float[total]; mWB = new float[total]; mWC = new float[total]; mW = new float[total]; mRest = new float[total];
+                // count per group, then place every binding at its group's slot range
+                int[] cnt = new int[G + 1];
+                for (int s = 0; s < ns; s++) { int[] gs = list[s].bG; for (int k = 0; k < gs.Length; k++) cnt[gs[k] + 1]++; }
+                for (int i = 0; i < G; i++) cnt[i + 1] += cnt[i];
+                int[] fill = new int[G];
+                for (int s = 0; s < ns; s++)
+                {
+                    ClipTarget t = list[s];
+                    for (int k = 0; k < t.bV.Length; k++)
+                    {
+                        int g = t.bG[k];
+                        int at = cnt[g] + fill[g]++;
+                        // insertion sort inside the group: nearest first, equal distances in application order
+                        float nr = t.bRest[k] < 0f ? -t.bRest[k] : t.bRest[k];
+                        while (at > cnt[g] && (mNearOf(at - 1) > nr))
+                        { Move(at - 1, at); at--; }
+                        mSlot[at] = s; mV[at] = t.bV[k]; mG[at] = g; mA[at] = t.bA[k]; mB[at] = t.bB[k]; mC[at] = t.bC[k];
+                        mWA[at] = t.bwA[k]; mWB[at] = t.bwB[k]; mWC[at] = t.bwC[k]; mW[at] = t.bW[k]; mRest[at] = t.bRest[k];
+                    }
+                }
+                int runs = 0;
+                for (int i = 0; i < G; i++) if (cnt[i + 1] > cnt[i]) runs++;
+                runStart = new int[runs + 1]; runCount = runs;
+                int r = 0;
+                for (int i = 0; i < G; i++) if (cnt[i + 1] > cnt[i]) runStart[r++] = cnt[i];
+                runStart[runs] = total;
+            }
+
+            float mNearOf(int i) { return mRest[i] < 0f ? -mRest[i] : mRest[i]; }
+
+            void Move(int from, int to)
+            {
+                mSlot[to] = mSlot[from]; mV[to] = mV[from]; mG[to] = mG[from]; mA[to] = mA[from]; mB[to] = mB[from]; mC[to] = mC[from];
+                mWA[to] = mWA[from]; mWB[to] = mWB[from]; mWC[to] = mWC[from]; mW[to] = mW[from]; mRest[to] = mRest[from];
+            }
+
+            // The garment verts and normals the bindings read, through a matrix: the same
+            // sums as Matrix4x4.MultiplyPoint3x4 and MultiplyVector, without a call each.
+            public static void XformPoints(int[] need, List<Vector3> src, ref Matrix4x4 M, Vector3[] dst)
+            {
+                float m00 = M.m00, m01 = M.m01, m02 = M.m02, m03 = M.m03;
+                float m10 = M.m10, m11 = M.m11, m12 = M.m12, m13 = M.m13;
+                float m20 = M.m20, m21 = M.m21, m22 = M.m22, m23 = M.m23;
+                for (int j = 0; j < need.Length; j++)
+                {
+                    int i = need[j];
+                    Vector3 p = src[i];
+                    dst[i] = new Vector3((m00 * p.x + m01 * p.y + m02 * p.z) + m03,
+                                         (m10 * p.x + m11 * p.y + m12 * p.z) + m13,
+                                         (m20 * p.x + m21 * p.y + m22 * p.z) + m23);
+                }
+            }
+
+            public static void XformVectors(int[] need, List<Vector3> src, ref Matrix4x4 M, Vector3[] dst)
+            {
+                float m00 = M.m00, m01 = M.m01, m02 = M.m02;
+                float m10 = M.m10, m11 = M.m11, m12 = M.m12;
+                float m20 = M.m20, m21 = M.m21, m22 = M.m22;
+                for (int j = 0; j < need.Length; j++)
+                {
+                    int i = need[j];
+                    Vector3 p = src[i];
+                    dst[i] = new Vector3(m00 * p.x + m01 * p.y + m02 * p.z,
+                                         m10 * p.x + m11 * p.y + m12 * p.z,
+                                         m20 * p.x + m21 * p.y + m22 * p.z);
+                }
+            }
+
+            // Every bound vertex against its garment, the nearest garment first, and a vertex
+            // stops at the first garment that reaches it (the nearest one governs). With
+            // stats on, the rest of its garments are measured too, for the telemetry line.
+            // Same arithmetic as the original loop, per component with each intermediate
+            // kept as a float.
+            public void PushAll(Vector3[] body, Vector3[] bodyN, float clear, float maxCorr, float strength, bool stats)
+            {
+                int[] V = mV, A = mA, B = mB, C = mC, Sl = mSlot;
+                float[] WA = mWA, WB = mWB, WC = mWC, W = mW, R = mRest;
+                Vector3[] pushA = push; int[] sl = sList; bool[] ok = valid;
+                Vector3[][] sgv = slotGv, sgn = slotGn;
+                int sc = 0; bool any = false;
+                if (stats) { System.Array.Clear(penCnt, 0, penCnt.Length); System.Array.Clear(penMax, 0, penMax.Length); }
+                for (int r = 0; r < runCount; r++)
+                {
+                    bool done = false;
+                    for (int k = runStart[r], e = runStart[r + 1]; k < e; k++)
+                    {
+                        int slot = Sl[k];
+                        if (!ok[slot]) continue;
+                        Vector3[] gv = sgv[slot], gn = sgn[slot];
+                        int ia = A[k], ib = B[k], ic = C[k];
+                        float wa = WA[k], wb = WB[k], wc = WC[k];
+                        Vector3 n0 = gn[ia], n1 = gn[ib], n2 = gn[ic];
+                        float nx0 = n0.x * wa, nx1 = n1.x * wb; float nx01 = nx0 + nx1; float nx2 = n2.x * wc; float nx = nx01 + nx2;
+                        float ny0 = n0.y * wa, ny1 = n1.y * wb; float ny01 = ny0 + ny1; float ny2 = n2.y * wc; float ny = ny01 + ny2;
+                        float nz0 = n0.z * wa, nz1 = n1.z * wb; float nz01 = nz0 + nz1; float nz2 = n2.z * wc; float nz = nz01 + nz2;
+                        float nm = (float)System.Math.Sqrt(nx * nx + ny * ny + nz * nz);
+                        if (nm < 1e-6f) continue;
+                        float ux = nx / nm, uy = ny / nm, uz = nz / nm;
+                        int vi = V[k];
+                        Vector3 bn = bodyN[vi];
+                        float orient = ux * bn.x + uy * bn.y + uz * bn.z;
+                        if (orient < 0f) { ux = -ux; uy = -uy; uz = -uz; }
+                        Vector3 g0 = gv[ia], g1 = gv[ib], g2 = gv[ic];
+                        float px0 = g0.x * wa, px1 = g1.x * wb; float px01 = px0 + px1; float px2 = g2.x * wc; float px = px01 + px2;
+                        float py0 = g0.y * wa, py1 = g1.y * wb; float py01 = py0 + py1; float py2 = g2.y * wc; float py = py01 + py2;
+                        float pz0 = g0.z * wa, pz1 = g1.z * wb; float pz01 = pz0 + pz1; float pz2 = g2.z * wc; float pz = pz01 + pz2;
+                        Vector3 bv = body[vi];
+                        float dx = bv.x - px, dy = bv.y - py, dz = bv.z - pz;
+                        float sd = dx * ux + dy * uy + dz * uz;
+                        float limit = R[k] - clear;
+                        if (sd <= limit) continue;
+                        float depth = sd - limit;
+                        if (stats)
+                        {
+                            if (depth > penMax[slot]) penMax[slot] = depth;
+                            penCnt[slot]++;
+                        }
+                        if (done) continue;
+                        // CLAMP rather than abandon: an absolute give-up test switched the guard
+                        // off exactly when penetration was deepest, which popped
+                        if (depth > maxCorr) depth = maxCorr;
+                        float sc2 = -depth * W[k] * strength;
+                        int g = mG[k];
+                        pushA[g] = new Vector3(ux * sc2, uy * sc2, uz * sc2);
+                        sl[sc++] = g;
+                        any = true;
+                        done = true;
+                        if (!stats) break;
+                    }
+                }
+                sCount = sc; anyPush = any;
+                if (stats)
+                    for (int s = 0; s < built.Count; s++) { built[s].pen += penCnt[s]; if (penMax[s] > built[s].penMax) built[s].penMax = penMax[s]; }
+            }
+
+            // Smooth the pushes over the surface, ease the correction toward them, and add what
+            // is left to the body. True when a body vertex moved.
+            public bool Finish(float rate, Vector3[] body)
+            {
+                if (++gen == int.MaxValue) { System.Array.Clear(mark, 0, mark.Length); gen = 1; }
+                int aCount = 0;
+                if (sCount > 0)
+                {
+                    int[] al = aList, mk = mark;
+                    for (int i = 0; i < sCount; i++) { int g = sList[i]; mk[g] = gen; al[aCount++] = g; }
+                    if (adjStart != null)
+                    {
+                        int[] st = adjStart, nb = adjNb;
+                        for (int i = 0; i < sCount; i++)
+                        {
+                            int g = sList[i];
+                            for (int j = st[g]; j < st[g + 1]; j++) { int o = nb[j]; if (mk[o] != gen) { mk[o] = gen; al[aCount++] = o; } }
+                        }
+                        int ring1 = aCount;
+                        SmoothPass(ring1);
+                        for (int i = 0; i < ring1; i++)
+                        {
+                            int g = al[i];
+                            for (int j = st[g]; j < st[g + 1]; j++) { int o = nb[j]; if (mk[o] != gen) { mk[o] = gen; al[aCount++] = o; } }
+                        }
+                        SmoothPass(aCount);
+                    }
+                }
+                // ease each correction toward its target instead of snapping, so a vertex
+                // entering or leaving the guard can't pop for a frame
+                bool any = anyPush;
+                int next = 0;
+                for (int i = 0; i < aCount; i++) next = Ease(aList[i], rate, ref any, next);
+                for (int i = 0; i < actCount; i++)
+                {
+                    int g = actCur[i];
+                    if (mark[g] == gen) continue;   // already eased above
+                    next = Ease(g, rate, ref any, next);
+                }
+                int[] sw = actCur; actCur = actNext; actNext = sw; actCount = next;
+                bool moved = false;
+                // scatter over weld groups so UV seams can't tear
+                if (any)
+                {
+                    int[] ms = memStart, mi = memIdx; Vector3[] pr = prev;
+                    for (int i = 0; i < actCount; i++)
+                    {
+                        int g = actCur[i];
+                        Vector3 d = pr[g];
+                        float dx = d.x, dy = d.y, dz = d.z;
+                        if (dx * dx + dy * dy + dz * dz < 1e-12f) continue;
+                        for (int m = ms[g], me = ms[g + 1]; m < me; m++)
+                        {
+                            int v = mi[m];
+                            Vector3 b = body[v];
+                            body[v] = new Vector3(b.x + dx, b.y + dy, b.z + dz);
+                        }
+                        moved = true;
+                    }
+                }
+                // leave the pushes as found: all clear
+                for (int i = 0; i < aCount; i++) push[aList[i]] = new Vector3(0f, 0f, 0f);
+                sCount = 0; anyPush = false;
+                return moved;
+            }
+
+            int Ease(int g, float rate, ref bool any, int next)
+            {
+                Vector3 p = push[g], q = prev[g];
+                float ps = p.x * p.x + p.y * p.y + p.z * p.z;
+                float qs = q.x * q.x + q.y * q.y + q.z * q.z;
+                if (ps < 1e-12f && qs < 1e-12f) return next;
+                float qx = q.x + (p.x - q.x) * rate;
+                float qy = q.y + (p.y - q.y) * rate;
+                float qz = q.z + (p.z - q.z) * rate;
+                prev[g] = new Vector3(qx, qy, qz);
+                float s = qx * qx + qy * qy + qz * qz;
+                if (s > 1e-12f) any = true;
+                if (s >= 1e-12f) actNext[next++] = g;
+                return next;
+            }
+
+            void SmoothPass(int count)
+            {
+                int[] st = adjStart, nb = adjNb, al = aList;
+                Vector3[] pu = push, tm = tmp;
+                for (int i = 0; i < count; i++)
+                {
+                    int g = al[i];
+                    int s0 = st[g], s1 = st[g + 1];
+                    if (s1 - s0 < 2) { tm[g] = pu[g]; continue; }
+                    float ax = 0f, ay = 0f, az = 0f;
+                    for (int j = s0; j < s1; j++)
+                    {
+                        Vector3 q = pu[nb[j]];
+                        ax = ax + q.x; ay = ay + q.y; az = az + q.z;
+                    }
+                    float cnt = (float)(s1 - s0);
+                    float bx = ax / cnt, by = ay / cnt, bz = az / cnt;
+                    Vector3 a = pu[g];
+                    tm[g] = new Vector3(a.x + (bx - a.x) * 0.5f, a.y + (by - a.y) * 0.5f, a.z + (bz - a.z) * 0.5f);
+                }
+                for (int i = 0; i < count; i++) { int g = al[i]; pu[g] = tm[g]; }
             }
         }
 
